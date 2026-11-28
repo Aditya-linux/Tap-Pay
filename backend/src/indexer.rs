@@ -27,6 +27,7 @@ pub fn topic_hash(signature: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct JsonRpcResponse<T> {
     result: Option<T>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -192,8 +193,8 @@ pub fn spawn_monad_indexer(
         let mut next_block: Option<u64> = None;
 
         info!(
-            rpc = %config.monad_rpc_url,
-            ledgers = ?addresses,
+            chain_id = config.monad_chain_id,
+            ledger_count = addresses.len(),
             poll_ms = config.indexer_poll_ms,
             "Monad PaymentLogged indexer started"
         );
@@ -266,14 +267,17 @@ async fn fetch_block_number(client: &reqwest::Client, rpc_url: &str) -> Result<u
         .json(&body)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_reqwest_error("eth_blockNumber", &e))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "eth_blockNumber JSON decode failed".to_string())?;
+    if resp.error.is_some() {
+        return Err("eth_blockNumber returned JSON-RPC error".to_string());
+    }
     let hex_num = resp
         .result
         .ok_or_else(|| "missing eth_blockNumber result".to_string())?;
-    parse_hex_u64(&hex_num).ok_or_else(|| format!("invalid hex block number: {hex_num}"))
+    parse_hex_u64(&hex_num).ok_or_else(|| "invalid hex block number".to_string())
 }
 
 async fn fetch_logs(
@@ -300,9 +304,25 @@ async fn fetch_logs(
         .json(&body)
         .send()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| sanitize_reqwest_error("eth_getLogs", &e))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(resp.result.unwrap_or_default())
+        .map_err(|_| "eth_getLogs JSON decode failed".to_string())?;
+    if resp.error.is_some() {
+        return Err("eth_getLogs returned JSON-RPC error".to_string());
+    }
+    resp.result
+        .ok_or_else(|| "missing eth_getLogs result".to_string())
+}
+
+fn sanitize_reqwest_error(method: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{method} request timed out")
+    } else if let Some(status) = err.status() {
+        format!("{method} HTTP error {}", status.as_u16())
+    } else if err.is_connect() {
+        format!("{method} connection error")
+    } else {
+        format!("{method} transport error")
+    }
 }

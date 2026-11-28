@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,6 +8,8 @@ use tokio::sync::Mutex;
 
 use crate::config::{is_valid_bytes32, is_valid_evm_address};
 use crate::metrics::GatewayMetrics;
+
+const MAX_QUEUED_PER_SHARD: usize = 1_024;
 
 /// Incoming gasless EIP-2612 permit relay request matching `MultiTokenLedger.payERC20WithPermit`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -33,11 +36,23 @@ pub struct PermitRelayReceipt {
     pub session_id_hash: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueuedPermitRelay {
+    pub relayer_shard: String,
+    pub assigned_nonce: u64,
+    pub request: PermitRelayRequest,
+}
+
+#[derive(Debug)]
+struct ShardState {
+    next_nonce: u64,
+    queue: VecDeque<QueuedPermitRelay>,
+}
+
 #[derive(Debug)]
 struct RelayerShard {
     address: String,
-    next_nonce: Mutex<u64>,
-    in_flight: AtomicU64,
+    state: Mutex<ShardState>,
 }
 
 /// Nonce-sharded gasless relayer pool.
@@ -57,8 +72,10 @@ impl RelayerPool {
             .filter(|a| is_valid_evm_address(a))
             .map(|address| RelayerShard {
                 address: address.to_lowercase(),
-                next_nonce: Mutex::new(0),
-                in_flight: AtomicU64::new(0),
+                state: Mutex::new(ShardState {
+                    next_nonce: 0,
+                    queue: VecDeque::new(),
+                }),
             })
             .collect();
 
@@ -74,7 +91,21 @@ impl RelayerPool {
         self.shards.len()
     }
 
-    /// Validate a gasless permit request and reserve a monotonic nonce on the next relayer shard.
+    pub async fn pending_count(&self) -> usize {
+        let mut total = 0;
+        for shard in &self.shards {
+            total += shard.state.lock().await.queue.len();
+        }
+        total
+    }
+
+    pub async fn pop_next_for_shard(&self, shard_idx: usize) -> Option<QueuedPermitRelay> {
+        let shard = self.shards.get(shard_idx)?;
+        shard.state.lock().await.queue.pop_front()
+    }
+
+    /// Validate a gasless permit request, reserve a monotonic nonce on the next relayer shard,
+    /// and retain the payload in the shard's bounded submission queue.
     pub async fn enqueue_permit_relay(
         &self,
         req: &PermitRelayRequest,
@@ -95,16 +126,25 @@ impl RelayerPool {
 
         let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.shards.len();
         let shard = &self.shards[idx];
-        shard.in_flight.fetch_add(1, Ordering::Relaxed);
 
         let assigned_nonce = {
-            let mut guard = shard.next_nonce.lock().await;
-            let nonce = *guard;
-            *guard += 1;
+            let mut guard = shard.state.lock().await;
+            if guard.queue.len() >= MAX_QUEUED_PER_SHARD {
+                self.metrics
+                    .relayer_requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err("Relayer shard queue is full; retry shortly".to_string());
+            }
+            let nonce = guard.next_nonce;
+            guard.next_nonce += 1;
+            guard.queue.push_back(QueuedPermitRelay {
+                relayer_shard: shard.address.clone(),
+                assigned_nonce: nonce,
+                request: req.clone(),
+            });
             nonce
         };
 
-        shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         self.metrics
             .relayer_requests_accepted
             .fetch_add(1, Ordering::Relaxed);

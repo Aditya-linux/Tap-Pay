@@ -12,7 +12,9 @@ pub struct GatewayConfig {
     pub supabase_url: Option<String>,
     pub supabase_anon_key: Option<String>,
     pub rate_limit_per_min: u32,
+    pub trust_proxy_headers: bool,
     pub relayer_shard_addresses: Vec<String>,
+    pub relayer_submission_enabled: bool,
 }
 
 impl GatewayConfig {
@@ -55,6 +57,9 @@ impl GatewayConfig {
             })
             .unwrap_or_default();
 
+        let trust_proxy_headers = env_bool("TRUST_PROXY_HEADERS", false);
+        let relayer_submission_enabled = env_bool("RELAYER_SUBMISSION_ENABLED", false);
+
         Self {
             port,
             monad_rpc_url,
@@ -66,9 +71,18 @@ impl GatewayConfig {
             supabase_url: opt_non_empty_env("SUPABASE_URL"),
             supabase_anon_key: opt_non_empty_env("SUPABASE_ANON_KEY"),
             rate_limit_per_min,
+            trust_proxy_headers,
             relayer_shard_addresses,
+            relayer_submission_enabled,
         }
     }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(default)
 }
 
 fn opt_non_empty_env(name: &str) -> Option<String> {

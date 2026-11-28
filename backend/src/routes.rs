@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
@@ -19,6 +20,9 @@ use crate::config::{is_valid_evm_address, GatewayConfig};
 use crate::hub::PaymentHub;
 use crate::metrics::GatewayMetrics;
 use crate::relayer::{PermitRelayRequest, RelayerPool};
+
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -85,30 +89,36 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-fn extract_client_key(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> String {
-    if let Some(val) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(val) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(last) = val
-            .rsplit(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+fn extract_client_key(
+    headers: &HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    trust_proxy_headers: bool,
+) -> String {
+    if trust_proxy_headers {
+        if let Some(val) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
         {
-            return last.to_string();
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(val) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(last) = val
+                .rsplit(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return last.to_string();
+            }
         }
     }
     peer.map(|ConnectInfo(addr)| addr.ip().to_string())
@@ -121,7 +131,7 @@ async fn resolve_username_handler(
     headers: HeaderMap,
     peer: Option<ConnectInfo<SocketAddr>>,
 ) -> impl IntoResponse {
-    let client_key = extract_client_key(&headers, peer);
+    let client_key = extract_client_key(&headers, peer, state.config.trust_proxy_headers);
     if !state.cache.allow_request(&client_key).await {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -150,7 +160,7 @@ async fn reverse_resolve_handler(
     headers: HeaderMap,
     peer: Option<ConnectInfo<SocketAddr>>,
 ) -> impl IntoResponse {
-    let client_key = extract_client_key(&headers, peer);
+    let client_key = extract_client_key(&headers, peer, state.config.trust_proxy_headers);
     if !state.cache.allow_request(&client_key).await {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -186,11 +196,20 @@ async fn relay_permit_handler(
     peer: Option<ConnectInfo<SocketAddr>>,
     Json(payload): Json<PermitRelayRequest>,
 ) -> impl IntoResponse {
-    let client_key = extract_client_key(&headers, peer);
+    let client_key = extract_client_key(&headers, peer, state.config.trust_proxy_headers);
     if !state.cache.allow_request(&client_key).await {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": "Rate limit exceeded" })),
+        );
+    }
+
+    if !state.config.relayer_submission_enabled {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({
+                "error": "Gasless permit submission worker is not enabled on this gateway"
+            })),
         );
     }
 
@@ -221,12 +240,24 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     let mut session_filter: Option<String> = None;
     let mut rx_channel: Option<tokio::sync::broadcast::Receiver<crate::hub::PaymentLoggedEvent>> =
         None;
+    let mut ping_ticker = tokio::time::interval(WS_PING_INTERVAL);
+    ping_ticker.tick().await;
+    let mut last_activity = Instant::now();
 
     loop {
         tokio::select! {
+            _ = ping_ticker.tick() => {
+                if last_activity.elapsed() > WS_IDLE_TIMEOUT {
+                    break;
+                }
+                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_activity = Instant::now();
                         if let Ok(cmd) = serde_json::from_str::<WsSubscribeMessage>(&text) {
                             if cmd.msg_type == "ping" {
                                 let _ = ws_tx.send(Message::Text(r#"{"type":"pong"}"#.to_string())).await;
@@ -251,7 +282,13 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = ws_tx.send(Message::Pong(payload)).await;
+                        last_activity = Instant::now();
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}

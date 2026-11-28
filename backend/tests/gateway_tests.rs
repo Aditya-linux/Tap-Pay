@@ -31,7 +31,9 @@ fn test_config(rate_limit: u32) -> GatewayConfig {
         supabase_url: None,
         supabase_anon_key: None,
         rate_limit_per_min: rate_limit,
+        trust_proxy_headers: false,
         relayer_shard_addresses: vec![SHARD_1.to_string(), SHARD_2.to_string()],
+        relayer_submission_enabled: false,
     }
 }
 
@@ -151,6 +153,9 @@ async fn relayer_pool_shards_nonces_and_rejects_invalid_permits() {
     assert_eq!(r2.assigned_nonce, 0);
     assert_eq!(r3.relayer_shard, SHARD_1);
     assert_eq!(r3.assigned_nonce, 1);
+    assert_eq!(pool.pending_count().await, 3);
+    assert_eq!(pool.pop_next_for_shard(0).await.unwrap().assigned_nonce, 0);
+    assert_eq!(pool.pending_count().await, 2);
 
     let mut expired = valid_req.clone();
     expired.deadline = 1;
@@ -239,13 +244,14 @@ async fn http_routes_serve_health_metrics_cached_usernames_and_rate_limits() {
         .unwrap();
     assert_eq!(miss.status(), StatusCode::NOT_FOUND);
 
-    // 5. Fourth request from same IP exceeds rate_limit_per_min=3 -> 429
+    // 5. Fourth request exceeds rate_limit_per_min=3 -> 429 even with spoofed x-real-ip
+    //    because trust_proxy_headers is false by default.
     let limited = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/v1/username/allce")
-                .header("x-real-ip", "203.0.113.10")
+                .header("x-real-ip", "198.51.100.99")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -264,4 +270,56 @@ async fn http_routes_serve_health_metrics_cached_usernames_and_rate_limits() {
         .await
         .unwrap();
     assert_eq!(prom.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn relay_permit_endpoint_returns_501_until_submission_worker_is_enabled() {
+    let config = test_config(10);
+    let metrics = Arc::new(GatewayMetrics::new());
+    let hub = Arc::new(PaymentHub::new(Arc::clone(&metrics)));
+    let cache = Arc::new(EdgeCache::new(&config, Arc::clone(&metrics)).await);
+    let relayer = Arc::new(RelayerPool::new(
+        config.monad_chain_id,
+        config.relayer_shard_addresses.clone(),
+        Arc::clone(&metrics),
+    ));
+
+    let app = build_router(AppState {
+        config,
+        hub,
+        cache,
+        relayer,
+        metrics,
+    });
+
+    let future_deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let body = serde_json::json!({
+        "chainId": 143,
+        "token": TOKEN_AUSD,
+        "from": ADDR_A,
+        "to": ADDR_B,
+        "amountWei": "5000000",
+        "sessionIdHash": format!("0x{}", "dd".repeat(32)),
+        "deadline": future_deadline,
+        "v": 27,
+        "r": format!("0x{}", "12".repeat(32)),
+        "s": format!("0x{}", "34".repeat(32)),
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/relay/permit")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 }
