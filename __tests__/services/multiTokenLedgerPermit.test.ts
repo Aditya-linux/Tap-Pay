@@ -15,7 +15,6 @@ jest.mock('ethers', () => {
 
 const TOKEN = '0x2222222222222222222222222222222222222222';
 const RECIPIENT = '0x3333333333333333333333333333333333333333';
-const TEST_KEY = '0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const DOMAIN_SEP = '0x' + 'bb'.repeat(32);
 
 const approvalInterface = new ethers.Interface([
@@ -29,7 +28,7 @@ describe('multiTokenLedger EIP-2612 permit flow', () => {
   });
 
   it('signs EIP-2612 permit and settles in 1 tx via payERC20WithPermit when preferPermit is true', async () => {
-    const wallet = new ethers.Wallet(TEST_KEY);
+    const wallet = ethers.Wallet.createRandom() as unknown as ethers.Wallet;
     const payERC20WithPermit = Object.assign(
       jest.fn().mockResolvedValue({hash: '0xpermit_tx'}),
       {staticCall: jest.fn().mockResolvedValue(undefined)},
@@ -64,7 +63,7 @@ describe('multiTokenLedger EIP-2612 permit flow', () => {
   });
 
   it('falls back cleanly to approve + payERC20WithLog when token does not support EIP-2612', async () => {
-    const realWallet = new ethers.Wallet(TEST_KEY);
+    const realWallet = ethers.Wallet.createRandom() as unknown as ethers.Wallet;
     const call = jest.fn().mockResolvedValue(boolTrue);
     const sendTransaction = jest.fn().mockResolvedValue({
       wait: jest.fn().mockResolvedValue({status: 1}),
@@ -101,7 +100,7 @@ describe('multiTokenLedger EIP-2612 permit flow', () => {
   });
 
   it('falls back to approve + payERC20WithLog when deployed ledger v1 reverts staticCall', async () => {
-    const realWallet = new ethers.Wallet(TEST_KEY);
+    const realWallet = ethers.Wallet.createRandom() as unknown as ethers.Wallet;
     const call = jest.fn().mockResolvedValue(boolTrue);
     const sendTransaction = jest.fn().mockResolvedValue({
       wait: jest.fn().mockResolvedValue({status: 1}),

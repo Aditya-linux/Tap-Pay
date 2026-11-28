@@ -116,6 +116,7 @@ contract MultiTokenLedger is Ownable2Step, Pausable, ReentrancyGuard {
         }
 
         _validatePaymentParams(to, amount, sessionIdHash);
+        processedSessions[msg.sender][sessionIdHash] = true;
         _executeERC20Payment(token, to, amount, sessionIdHash);
     }
 
@@ -153,6 +154,9 @@ contract MultiTokenLedger is Ownable2Step, Pausable, ReentrancyGuard {
 
         _validatePaymentParams(to, amount, sessionIdHash);
 
+        // Checks-Effects-Interactions: mark session processed before any external token call.
+        processedSessions[msg.sender][sessionIdHash] = true;
+
         try IERC20Permit(token).permit(msg.sender, address(this), amount, deadline, v, r, s) {
             // Permit applied
         } catch {
@@ -170,9 +174,6 @@ contract MultiTokenLedger is Ownable2Step, Pausable, ReentrancyGuard {
         uint256 amount,
         bytes32 sessionIdHash
     ) internal {
-        // Mark this payer's session as processed (Checks-Effects-Interactions)
-        processedSessions[msg.sender][sessionIdHash] = true;
-
         IERC20 erc20 = IERC20(token);
         uint256 balanceBefore = erc20.balanceOf(to);
         erc20.safeTransferFrom(msg.sender, to, amount);
