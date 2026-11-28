@@ -187,7 +187,12 @@ async fn http_routes_serve_health_metrics_cached_usernames_and_rate_limits() {
     // 1. Health endpoint
     let health = app
         .clone()
-        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
@@ -250,7 +255,12 @@ async fn http_routes_serve_health_metrics_cached_usernames_and_rate_limits() {
 
     // 6. Prometheus metrics endpoint
     let prom = app
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(prom.status(), StatusCode::OK);

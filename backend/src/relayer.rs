@@ -51,11 +51,7 @@ pub struct RelayerPool {
 }
 
 impl RelayerPool {
-    pub fn new(
-        chain_id: u64,
-        shard_addresses: Vec<String>,
-        metrics: Arc<GatewayMetrics>,
-    ) -> Self {
+    pub fn new(chain_id: u64, shard_addresses: Vec<String>, metrics: Arc<GatewayMetrics>) -> Self {
         let shards = shard_addresses
             .into_iter()
             .filter(|a| is_valid_evm_address(a))

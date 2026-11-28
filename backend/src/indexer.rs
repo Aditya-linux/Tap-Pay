@@ -105,7 +105,9 @@ pub fn decode_payment_log(log: &RawRpcLog, chain_id: u64) -> Option<PaymentLogge
 }
 
 fn topic_to_address(topic: &str) -> Option<String> {
-    let clean = topic.strip_prefix("0x").or_else(|| topic.strip_prefix("0X"))?;
+    let clean = topic
+        .strip_prefix("0x")
+        .or_else(|| topic.strip_prefix("0X"))?;
     if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -148,7 +150,13 @@ fn be_word_to_decimal(word: &[u8]) -> Option<String> {
     while digits.len() > 1 && *digits.last()? == 0 {
         digits.pop();
     }
-    Some(digits.into_iter().rev().map(|d| (b'0' + d) as char).collect())
+    Some(
+        digits
+            .into_iter()
+            .rev()
+            .map(|d| (b'0' + d) as char)
+            .collect(),
+    )
 }
 
 /// Spawn the background Monad event indexer.
@@ -205,11 +213,24 @@ pub fn spawn_monad_indexer(
 
                     if start <= head {
                         let end = (start + MAX_LOG_BLOCK_RANGE - 1).min(head);
-                        match fetch_logs(&client, &config.monad_rpc_url, &addresses, &topics, start, end).await {
+                        match fetch_logs(
+                            &client,
+                            &config.monad_rpc_url,
+                            &addresses,
+                            &topics,
+                            start,
+                            end,
+                        )
+                        .await
+                        {
                             Ok(logs) => {
                                 for raw in logs {
-                                    if let Some(event) = decode_payment_log(&raw, config.monad_chain_id) {
-                                        metrics.indexer_logs_processed.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(event) =
+                                        decode_payment_log(&raw, config.monad_chain_id)
+                                    {
+                                        metrics
+                                            .indexer_logs_processed
+                                            .fetch_add(1, Ordering::Relaxed);
                                         hub.publish(event);
                                     }
                                 }
@@ -249,7 +270,9 @@ async fn fetch_block_number(client: &reqwest::Client, rpc_url: &str) -> Result<u
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    let hex_num = resp.result.ok_or_else(|| "missing eth_blockNumber result".to_string())?;
+    let hex_num = resp
+        .result
+        .ok_or_else(|| "missing eth_blockNumber result".to_string())?;
     parse_hex_u64(&hex_num).ok_or_else(|| format!("invalid hex block number: {hex_num}"))
 }
 

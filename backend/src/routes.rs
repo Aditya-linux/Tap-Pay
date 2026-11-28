@@ -86,7 +86,10 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 fn extract_client_key(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> String {
-    if let Some(val) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+    if let Some(val) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -99,7 +102,12 @@ fn extract_client_key(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>
         }
     }
     if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(last) = val.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(last) = val
+            .rsplit(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return last.to_string();
         }
     }
