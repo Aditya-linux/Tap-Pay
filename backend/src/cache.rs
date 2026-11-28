@@ -13,6 +13,19 @@ use crate::metrics::GatewayMetrics;
 const CACHE_HIT_TTL_SECS: u64 = 300;
 const CACHE_MISS_TTL_SECS: u64 = 30;
 const RATE_WINDOW_SECS: u64 = 60;
+const MAX_LOCAL_CACHE_ENTRIES: usize = 10_000;
+const MAX_RATE_BUCKETS: usize = 50_000;
+
+/// Atomic Redis sliding-window increment + TTL enforcement.
+/// Also repairs any key left without a TTL if a prior client crashed mid-window.
+const REDIS_RATE_LIMIT_LUA: &str = r#"
+local count = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if count == 1 or ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"#;
 
 #[derive(Debug, Clone)]
 struct LocalEntry {
@@ -46,13 +59,13 @@ impl EdgeCache {
             Some(url) => match redis::Client::open(url.as_str()) {
                 Ok(client) => match ConnectionManager::new(client).await {
                     Ok(conn) => Some(conn),
-                    Err(err) => {
-                        warn!(error = %err, "Redis connection failed; falling back to in-memory cache");
+                    Err(_) => {
+                        warn!("Redis connection failed; falling back to in-memory cache");
                         None
                     }
                 },
-                Err(err) => {
-                    warn!(error = %err, "Invalid REDIS_URL; falling back to in-memory cache");
+                Err(_) => {
+                    warn!("Invalid REDIS_URL; falling back to in-memory cache");
                     None
                 }
             },
@@ -89,12 +102,13 @@ impl EdgeCache {
     pub async fn allow_request(&self, client_key: &str) -> bool {
         if let Some(mut conn) = self.redis.clone() {
             let redis_key = format!("tappay:rl:{client_key}");
-            let count: redis::RedisResult<u32> = conn.incr(&redis_key, 1).await;
+            let script = redis::Script::new(REDIS_RATE_LIMIT_LUA);
+            let count: redis::RedisResult<u32> = script
+                .key(&redis_key)
+                .arg(RATE_WINDOW_SECS)
+                .invoke_async(&mut conn)
+                .await;
             if let Ok(c) = count {
-                if c == 1 {
-                    let _: redis::RedisResult<bool> =
-                        conn.expire(&redis_key, RATE_WINDOW_SECS as i64).await;
-                }
                 if c > self.rate_limit_per_min {
                     self.metrics
                         .rate_limited_requests
@@ -106,6 +120,19 @@ impl EdgeCache {
         }
 
         let now = Instant::now();
+        let window = Duration::from_secs(RATE_WINDOW_SECS);
+        if self.rate_buckets.len() >= MAX_RATE_BUCKETS
+            && !self.rate_buckets.contains_key(client_key)
+        {
+            self.rate_buckets
+                .retain(|_, bucket| now.duration_since(bucket.window_start) < window);
+            if self.rate_buckets.len() >= MAX_RATE_BUCKETS {
+                if let Some(evict_key) = self.rate_buckets.iter().next().map(|e| e.key().clone()) {
+                    self.rate_buckets.remove(&evict_key);
+                }
+            }
+        }
+
         let mut entry = self
             .rate_buckets
             .entry(client_key.to_string())
@@ -113,7 +140,7 @@ impl EdgeCache {
                 count: 0,
                 window_start: now,
             });
-        if now.duration_since(entry.window_start) >= Duration::from_secs(RATE_WINDOW_SECS) {
+        if now.duration_since(entry.window_start) >= window {
             entry.count = 0;
             entry.window_start = now;
         }
@@ -229,13 +256,29 @@ impl EdgeCache {
     async fn store_entry(&self, key: &str, value: Option<String>, ttl_secs: u64) {
         if let Some(mut conn) = self.redis.clone() {
             let encoded = value.clone().unwrap_or_else(|| "__NONE__".to_string());
-            let _: redis::RedisResult<()> = conn.set_ex(key, encoded, ttl_secs).await;
+            if conn
+                .set_ex::<_, _, ()>(key, encoded, ttl_secs)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let now = Instant::now();
+        if self.local_cache.len() >= MAX_LOCAL_CACHE_ENTRIES && !self.local_cache.contains_key(key)
+        {
+            self.local_cache.retain(|_, entry| entry.expires_at > now);
+            if self.local_cache.len() >= MAX_LOCAL_CACHE_ENTRIES {
+                if let Some(evict_key) = self.local_cache.iter().next().map(|e| e.key().clone()) {
+                    self.local_cache.remove(&evict_key);
+                }
+            }
         }
         self.local_cache.insert(
             key.to_string(),
             LocalEntry {
                 value,
-                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                expires_at: now + Duration::from_secs(ttl_secs),
             },
         );
     }
