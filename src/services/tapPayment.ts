@@ -16,6 +16,7 @@ import {
 import {corroborateLog, getActiveRpcUrl, sendPayment, withRpcFailover} from './wallet';
 import {sendTokenTransfer} from './tokens/tokenTransfer';
 import {reverseResolveAddress} from './registry';
+import {subscribeToPaymentStream} from './paymentStream';
 import {
   createSessionIdHash,
   hashSessionId,
@@ -482,10 +483,61 @@ export async function waitForIncomingPayment(
   const expiryTimer = setTimeout(endWait, timeoutMs);
   signal?.addEventListener('abort', endWait);
 
+  const DEFAULT_POLL_INTERVAL_MS = 1000;
+  const STREAM_CONNECTED_POLL_INTERVAL_MS = 5000;
+  const {expectedSessionIdHash, expectedRequest} = normalizeIncomingFilter(expectedFilter);
+  let hintPending = false;
+
+  const wakePoll = () => {
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    const resolveWake = wake;
+    wake = undefined;
+    resolveWake?.();
+  };
+
+  // Optional WebSocket push stream: wakes the corroborated on-chain scanner immediately on
+  // PaymentLogged hints and relaxes background eth_getLogs polling while connected.
+  // Inert (returns null) when no wss:// gateway URL is configured.
+  const streamHandle = subscribeToPaymentStream(
+    {
+      address,
+      sessionIdHash: expectedSessionIdHash,
+      expectedAmountWei: expectedRequest?.amountWei,
+      expectedTokenSymbol: expectedRequest?.tokenSymbol,
+    },
+    {
+      onHint: () => {
+        hintPending = true;
+        wakePoll();
+      },
+      onStatusChange: connected => {
+        if (!connected) {
+          wakePoll();
+        }
+      },
+    },
+    scanController.signal,
+  );
+
   const sleep = () =>
     new Promise<void>(resolve => {
+      if (hintPending) {
+        hintPending = false;
+        resolve();
+        return;
+      }
+      const intervalMs = streamHandle?.isConnected()
+        ? STREAM_CONNECTED_POLL_INTERVAL_MS
+        : DEFAULT_POLL_INTERVAL_MS;
       wake = resolve;
-      pollTimer = setTimeout(resolve, Math.min(1000, Math.max(0, deadline - Date.now())));
+      pollTimer = setTimeout(() => {
+        pollTimer = undefined;
+        wake = undefined;
+        resolve();
+      }, Math.min(intervalMs, Math.max(0, deadline - Date.now())));
     });
 
   // The scan window MUST start at the chain head when the session began. Never fall back to
@@ -553,6 +605,7 @@ export async function waitForIncomingPayment(
     return await Promise.race([poll(), ended]);
   } finally {
     finished = true;
+    streamHandle?.close();
     scanController.abort();
     clearTimeout(expiryTimer);
     if (pollTimer !== undefined) clearTimeout(pollTimer);
