@@ -24,9 +24,21 @@ function isNonceError(error: unknown): boolean {
   return NONCE_RESYNC_PATTERNS.some(pattern => pattern.test(msg));
 }
 
+const DEFAULT_WATERMARK_TTL_MS = 30_000;
+
+interface NonceWatermark {
+  nextNonce: number;
+  updatedAt: number;
+}
+
 export class NonceManager {
-  private readonly nextByAddress = new Map<string, number>();
+  private readonly nextByAddress = new Map<string, NonceWatermark>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly watermarkTtlMs: number;
+
+  constructor(watermarkTtlMs = DEFAULT_WATERMARK_TTL_MS) {
+    this.watermarkTtlMs = watermarkTtlMs;
+  }
 
   private normalize(address: string): string {
     return address.trim().toLowerCase();
@@ -59,8 +71,9 @@ export class NonceManager {
   /**
    * Atomically allocate the next safe pending nonce for `address` and invoke
    * `broadcast(nonce)`. Advances the local pending watermark only after
-   * `broadcast` resolves; on nonce-related RPC errors, clears local state so
-   * the next attempt resyncs from the chain.
+   * `broadcast` resolves; expires stale watermarks after `watermarkTtlMs` so a
+   * dropped transaction never blocks subsequent taps, and clears local state on
+   * nonce-related RPC errors to resync from the chain.
    */
   async withManagedNonce<T>(
     address: string,
@@ -73,12 +86,20 @@ export class NonceManager {
       if (!Number.isSafeInteger(chainPending) || chainPending < 0) {
         throw new Error(`Invalid pending nonce returned by RPC: ${String(chainPending)}`);
       }
-      const localNext = this.nextByAddress.get(key);
+      const now = Date.now();
+      const entry = this.nextByAddress.get(key);
+      const localNext =
+        entry !== undefined && now - entry.updatedAt <= this.watermarkTtlMs
+          ? entry.nextNonce
+          : undefined;
+      if (entry !== undefined && localNext === undefined) {
+        this.nextByAddress.delete(key);
+      }
       const assigned = localNext !== undefined ? Math.max(chainPending, localNext) : chainPending;
 
       try {
         const result = await broadcast(assigned);
-        this.nextByAddress.set(key, assigned + 1);
+        this.nextByAddress.set(key, {nextNonce: assigned + 1, updatedAt: Date.now()});
         return result;
       } catch (error) {
         if (isNonceError(error)) {
@@ -91,7 +112,15 @@ export class NonceManager {
 
   /** Inspect the locally tracked next pending nonce (for diagnostics/tests). */
   peekNextNonce(address: string): number | undefined {
-    return this.nextByAddress.get(this.normalize(address));
+    const entry = this.nextByAddress.get(this.normalize(address));
+    if (!entry) {
+      return undefined;
+    }
+    if (Date.now() - entry.updatedAt > this.watermarkTtlMs) {
+      this.nextByAddress.delete(this.normalize(address));
+      return undefined;
+    }
+    return entry.nextNonce;
   }
 
   /** Reset tracked nonces for one address or all addresses (e.g. on wallet reset). */
