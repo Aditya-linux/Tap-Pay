@@ -10,6 +10,7 @@ use crate::config::{is_valid_bytes32, is_valid_evm_address};
 use crate::metrics::GatewayMetrics;
 
 const MAX_QUEUED_PER_SHARD: usize = 1_024;
+const MAX_AMOUNT_WEI_LEN: usize = 39; // u128::MAX is 39 decimal digits
 
 /// Incoming gasless EIP-2612 permit relay request matching `MultiTokenLedger.payERC20WithPermit`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -110,12 +111,15 @@ impl RelayerPool {
         &self,
         req: &PermitRelayRequest,
     ) -> Result<PermitRelayReceipt, String> {
-        if let Err(err) = self.validate_request(req) {
-            self.metrics
-                .relayer_requests_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(err);
-        }
+        let normalized_req = match self.validate_and_normalize_request(req) {
+            Ok(normalized) => normalized,
+            Err(err) => {
+                self.metrics
+                    .relayer_requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
 
         if self.shards.is_empty() {
             self.metrics
@@ -140,7 +144,7 @@ impl RelayerPool {
             guard.queue.push_back(QueuedPermitRelay {
                 relayer_shard: shard.address.clone(),
                 assigned_nonce: nonce,
-                request: req.clone(),
+                request: normalized_req,
             });
             nonce
         };
@@ -157,7 +161,10 @@ impl RelayerPool {
         })
     }
 
-    fn validate_request(&self, req: &PermitRelayRequest) -> Result<(), String> {
+    fn validate_and_normalize_request(
+        &self,
+        req: &PermitRelayRequest,
+    ) -> Result<PermitRelayRequest, String> {
         if req.chain_id != self.chain_id {
             return Err(format!(
                 "Unsupported chainId {} (expected {})",
@@ -185,6 +192,12 @@ impl RelayerPool {
         if req.v != 27 && req.v != 28 {
             return Err("Invalid permit signature v (must be 27 or 28)".to_string());
         }
+        if req.amount_wei.is_empty()
+            || req.amount_wei.len() > MAX_AMOUNT_WEI_LEN
+            || !req.amount_wei.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("Invalid amountWei".to_string());
+        }
         let amount: u128 = req
             .amount_wei
             .parse()
@@ -199,6 +212,17 @@ impl RelayerPool {
         if req.deadline <= now_sec {
             return Err("Permit deadline has expired".to_string());
         }
-        Ok(())
+        Ok(PermitRelayRequest {
+            chain_id: req.chain_id,
+            token: req.token.to_lowercase(),
+            from: req.from.to_lowercase(),
+            to: req.to.to_lowercase(),
+            amount_wei: amount.to_string(),
+            session_id_hash: req.session_id_hash.to_lowercase(),
+            deadline: req.deadline,
+            v: req.v,
+            r: req.r.to_lowercase(),
+            s: req.s.to_lowercase(),
+        })
     }
 }

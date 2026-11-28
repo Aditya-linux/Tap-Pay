@@ -161,9 +161,36 @@ async fn relayer_pool_shards_nonces_and_rejects_invalid_permits() {
     expired.deadline = 1;
     assert!(pool.enqueue_permit_relay(&expired).await.is_err());
 
-    let mut self_pay = valid_req;
+    let mut self_pay = valid_req.clone();
     self_pay.to = ADDR_A.to_string();
     assert!(pool.enqueue_permit_relay(&self_pay).await.is_err());
+
+    let mut oversized_amount = valid_req;
+    oversized_amount.amount_wei = format!("{}1", "0".repeat(100));
+    assert!(pool.enqueue_permit_relay(&oversized_amount).await.is_err());
+}
+
+#[tokio::test]
+async fn edge_cache_eviction_at_capacity_does_not_deadlock() {
+    let config = test_config(5);
+    let metrics = Arc::new(GatewayMetrics::new());
+    let cache = EdgeCache::new(&config, metrics)
+        .await
+        .with_capacity_limits(2, 2);
+
+    cache.put_username("user1", Some(ADDR_A)).await;
+    cache.put_username("user2", Some(ADDR_B)).await;
+    // Third live insert forces eviction on a full DashMap — must not deadlock.
+    cache.put_username("user3", Some(ADDR_A)).await;
+    assert_eq!(
+        cache.resolve_username("user3").await.as_deref(),
+        Some(ADDR_A)
+    );
+
+    assert!(cache.allow_request("ip-1").await);
+    assert!(cache.allow_request("ip-2").await);
+    // Third distinct live IP forces rate-bucket eviction — must not deadlock.
+    assert!(cache.allow_request("ip-3").await);
 }
 
 #[tokio::test]

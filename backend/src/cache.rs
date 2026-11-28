@@ -47,6 +47,8 @@ pub struct EdgeCache {
     local_cache: DashMap<String, LocalEntry>,
     rate_buckets: DashMap<String, RateBucket>,
     rate_limit_per_min: u32,
+    max_local_cache_entries: usize,
+    max_rate_buckets: usize,
     supabase_url: Option<String>,
     supabase_anon_key: Option<String>,
     http: reqwest::Client,
@@ -82,11 +84,23 @@ impl EdgeCache {
             local_cache: DashMap::new(),
             rate_buckets: DashMap::new(),
             rate_limit_per_min: config.rate_limit_per_min,
+            max_local_cache_entries: MAX_LOCAL_CACHE_ENTRIES,
+            max_rate_buckets: MAX_RATE_BUCKETS,
             supabase_url: config.supabase_url.clone(),
             supabase_anon_key: config.supabase_anon_key.clone(),
             http,
             metrics,
         }
+    }
+
+    pub fn with_capacity_limits(
+        mut self,
+        max_local_cache_entries: usize,
+        max_rate_buckets: usize,
+    ) -> Self {
+        self.max_local_cache_entries = max_local_cache_entries.max(1);
+        self.max_rate_buckets = max_rate_buckets.max(1);
+        self
     }
 
     /// Normalize a username identically to `src/services/usernameAuth.ts` (lowercase, 1->l, 0->o).
@@ -121,13 +135,15 @@ impl EdgeCache {
 
         let now = Instant::now();
         let window = Duration::from_secs(RATE_WINDOW_SECS);
-        if self.rate_buckets.len() >= MAX_RATE_BUCKETS
+        if self.rate_buckets.len() >= self.max_rate_buckets
             && !self.rate_buckets.contains_key(client_key)
         {
             self.rate_buckets
                 .retain(|_, bucket| now.duration_since(bucket.window_start) < window);
-            if self.rate_buckets.len() >= MAX_RATE_BUCKETS {
-                if let Some(evict_key) = self.rate_buckets.iter().next().map(|e| e.key().clone()) {
+            if self.rate_buckets.len() >= self.max_rate_buckets {
+                // Drop DashMap iterator (and its shard read lock) before acquiring write lock in remove().
+                let evict_key = self.rate_buckets.iter().next().map(|e| e.key().clone());
+                if let Some(evict_key) = evict_key {
                     self.rate_buckets.remove(&evict_key);
                 }
             }
@@ -265,11 +281,14 @@ impl EdgeCache {
             }
         }
         let now = Instant::now();
-        if self.local_cache.len() >= MAX_LOCAL_CACHE_ENTRIES && !self.local_cache.contains_key(key)
+        if self.local_cache.len() >= self.max_local_cache_entries
+            && !self.local_cache.contains_key(key)
         {
             self.local_cache.retain(|_, entry| entry.expires_at > now);
-            if self.local_cache.len() >= MAX_LOCAL_CACHE_ENTRIES {
-                if let Some(evict_key) = self.local_cache.iter().next().map(|e| e.key().clone()) {
+            if self.local_cache.len() >= self.max_local_cache_entries {
+                // Drop DashMap iterator (and its shard read lock) before acquiring write lock in remove().
+                let evict_key = self.local_cache.iter().next().map(|e| e.key().clone());
+                if let Some(evict_key) = evict_key {
                     self.local_cache.remove(&evict_key);
                 }
             }
