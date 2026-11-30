@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use tiny_keccak::{Hasher, Keccak};
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -76,8 +77,22 @@ struct RpcTxLookupResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RpcTxObject {
     from: Option<String>,
+    to: Option<String>,
+    value: Option<String>,
+    input: Option<String>,
+    chain_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedRpcPayment {
+    from: String,
+    to: String,
+    token: Option<String>,
+    amount_wei: u128,
+    session_id_hash: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -421,9 +436,19 @@ async fn optimistic_push_handler(
         );
     }
 
-    match verify_tx_on_monad_rpc(&state.config.monad_rpc_url, &tx_hash_norm, &from_norm).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let verified = match verify_tx_on_monad_rpc(
+        &state.config,
+        &tx_hash_norm,
+        &from_norm,
+        &to_norm,
+        token_norm.as_deref(),
+        amount,
+        session_norm.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
             state
                 .metrics
                 .optimistic_pushes_rejected
@@ -431,7 +456,7 @@ async fn optimistic_push_handler(
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({
-                    "error": "Transaction not found on Monad RPC or sender mismatch"
+                    "error": "Transaction not found on Monad RPC or payment fields do not match ledger calldata"
                 })),
             );
         }
@@ -445,7 +470,7 @@ async fn optimistic_push_handler(
                 Json(serde_json::json!({ "error": "Failed to verify transaction on Monad RPC" })),
             );
         }
-    }
+    };
 
     if !state.hub.try_mark_optimistic_tx(&tx_hash_norm) {
         return (
@@ -456,12 +481,12 @@ async fn optimistic_push_handler(
 
     let event = PaymentLoggedEvent::optimistic(
         payload.chain_id,
-        from_norm,
-        to_norm,
-        token_norm,
+        verified.from,
+        verified.to,
+        verified.token,
         token_symbol_norm,
-        amount.to_string(),
-        session_norm,
+        verified.amount_wei.to_string(),
+        Some(verified.session_id_hash),
         tx_hash_norm,
     );
     let delivered = state.hub.publish(event);
@@ -494,13 +519,166 @@ fn rpc_http_client() -> Result<&'static reqwest::Client, &'static str> {
         .ok_or("http client build error")
 }
 
+fn function_selector(signature: &str) -> [u8; 4] {
+    let mut keccak = Keccak::v256();
+    let mut out = [0u8; 32];
+    keccak.update(signature.as_bytes());
+    keccak.finalize(&mut out);
+    [out[0], out[1], out[2], out[3]]
+}
+
+fn parse_hex_u128(hex_str: &str) -> Option<u128> {
+    let clean = hex_str
+        .strip_prefix("0x")
+        .or_else(|| hex_str.strip_prefix("0X"))
+        .unwrap_or(hex_str);
+    if clean.is_empty() || clean.len() > 32 {
+        return None;
+    }
+    u128::from_str_radix(clean, 16).ok()
+}
+
+fn decode_abi_address(word: &[u8]) -> Option<String> {
+    if word.len() != 32 || !word[0..12].iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(format!("0x{}", hex::encode(&word[12..32])))
+}
+
+fn decode_abi_u128(word: &[u8]) -> Option<u128> {
+    if word.len() != 32 || !word[0..16].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&word[16..32]);
+    Some(u128::from_be_bytes(buf))
+}
+
+fn decode_abi_bytes32(word: &[u8]) -> Option<String> {
+    if word.len() != 32 {
+        return None;
+    }
+    Some(format!("0x{}", hex::encode(word)))
+}
+
+/// Decode and validate a TapPayLedger or MultiTokenLedger payment call directly from the
+/// Monad RPC transaction object so callers cannot forge recipient, token, amount, or session.
+fn decode_ledger_tx_payment(
+    tx: &RpcTxObject,
+    config: &GatewayConfig,
+) -> Option<VerifiedRpcPayment> {
+    if let Some(chain_hex) = tx.chain_id.as_deref() {
+        let tx_chain = parse_hex_u128(chain_hex)?;
+        if tx_chain != u128::from(config.monad_chain_id) {
+            return None;
+        }
+    }
+
+    let rpc_from = tx.from.as_deref()?;
+    let rpc_to = tx.to.as_deref()?;
+    if !is_valid_evm_address(rpc_from) || !is_valid_evm_address(rpc_to) {
+        return None;
+    }
+    let from = rpc_from.trim().to_lowercase();
+    let contract = rpc_to.trim().to_lowercase();
+
+    let is_tappay_ledger = config
+        .tappay_ledger_address
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(&contract));
+    let is_multi_ledger = config
+        .multi_token_ledger_address
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(&contract));
+    if !is_tappay_ledger && !is_multi_ledger {
+        return None;
+    }
+
+    let input_raw = tx.input.as_deref()?;
+    let input_hex = input_raw
+        .strip_prefix("0x")
+        .or_else(|| input_raw.strip_prefix("0X"))?;
+    let input = hex::decode(input_hex).ok()?;
+    if input.len() < 4 {
+        return None;
+    }
+    let selector: [u8; 4] = [input[0], input[1], input[2], input[3]];
+    let args = &input[4..];
+
+    let sel_pay_native_2 = function_selector("payWithLog(address,bytes32)");
+    let sel_pay_native_3 = function_selector("payWithLog(address,bytes32,uint256)");
+    let sel_pay_erc20 = function_selector("payERC20WithLog(address,address,uint256,bytes32)");
+    let sel_pay_erc20_permit = function_selector(
+        "payERC20WithPermit(address,address,uint256,bytes32,uint256,uint8,bytes32,bytes32)",
+    );
+
+    if selector == sel_pay_native_2 && (is_tappay_ledger || is_multi_ledger) && args.len() == 64 {
+        let to = decode_abi_address(&args[0..32])?;
+        let session_id_hash = decode_abi_bytes32(&args[32..64])?;
+        let amount_wei = parse_hex_u128(tx.value.as_deref()?)?;
+        if amount_wei == 0 || from == to {
+            return None;
+        }
+        return Some(VerifiedRpcPayment {
+            from,
+            to,
+            token: None,
+            amount_wei,
+            session_id_hash,
+        });
+    }
+
+    if selector == sel_pay_native_3 && is_tappay_ledger && args.len() == 96 {
+        let to = decode_abi_address(&args[0..32])?;
+        let session_id_hash = decode_abi_bytes32(&args[32..64])?;
+        let amount_wei = parse_hex_u128(tx.value.as_deref()?)?;
+        if amount_wei == 0 || from == to {
+            return None;
+        }
+        return Some(VerifiedRpcPayment {
+            from,
+            to,
+            token: None,
+            amount_wei,
+            session_id_hash,
+        });
+    }
+
+    if (selector == sel_pay_erc20 && args.len() == 128
+        || selector == sel_pay_erc20_permit && args.len() == 256)
+        && is_multi_ledger
+    {
+        let token = decode_abi_address(&args[0..32])?;
+        let to = decode_abi_address(&args[32..64])?;
+        let amount_wei = decode_abi_u128(&args[64..96])?;
+        let session_id_hash = decode_abi_bytes32(&args[96..128])?;
+        if amount_wei == 0 || from == to || token == "0x0000000000000000000000000000000000000000" {
+            return None;
+        }
+        return Some(VerifiedRpcPayment {
+            from,
+            to,
+            token: Some(token),
+            amount_wei,
+            session_id_hash,
+        });
+    }
+
+    None
+}
+
 /// Authoritatively verify that `tx_hash` is known to the configured Monad RPC node
-/// and originates from `expected_from` before emitting a stage-1 optimistic push.
+/// AND that its contract target, sender, recipient, token, amount, and sessionIdHash
+/// all match the claimed optimistic push payload.
 async fn verify_tx_on_monad_rpc(
-    rpc_url: &str,
+    config: &GatewayConfig,
     tx_hash: &str,
     expected_from: &str,
-) -> Result<bool, &'static str> {
+    expected_to: &str,
+    expected_token: Option<&str>,
+    expected_amount: u128,
+    expected_session: Option<&str>,
+) -> Result<Option<VerifiedRpcPayment>, &'static str> {
     let client = rpc_http_client()?;
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -509,7 +687,7 @@ async fn verify_tx_on_monad_rpc(
         "params": [tx_hash]
     });
     let resp: RpcTxLookupResponse = client
-        .post(rpc_url)
+        .post(&config.monad_rpc_url)
         .json(&body)
         .send()
         .await
@@ -521,12 +699,21 @@ async fn verify_tx_on_monad_rpc(
         return Err("rpc returned error");
     }
     let Some(tx) = resp.result else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(rpc_from) = tx.from else {
-        return Ok(false);
+    let Some(verified) = decode_ledger_tx_payment(&tx, config) else {
+        return Ok(None);
     };
-    Ok(rpc_from.trim().to_lowercase() == expected_from)
+    let matches_sender = verified.from == expected_from;
+    let matches_recipient = verified.to == expected_to;
+    let matches_token = verified.token.as_deref() == expected_token;
+    let matches_amount = verified.amount_wei == expected_amount;
+    let matches_session = expected_session.is_none_or(|s| s == verified.session_id_hash);
+    if matches_sender && matches_recipient && matches_token && matches_amount && matches_session {
+        Ok(Some(verified))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {

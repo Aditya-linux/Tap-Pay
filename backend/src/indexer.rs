@@ -20,8 +20,11 @@ pub const MAX_LOG_BLOCK_RANGE: u64 = 100;
 const MAX_DEDUP_ENTRIES: usize = 4_096;
 const WS_RPC_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_RPC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_RECONNECT_INITIAL_MS: u64 = 500;
 const WS_RECONNECT_MAX_MS: u64 = 15_000;
+const MAX_HTTP_CATCHUP_BATCHES: usize = 50;
 
 const TAPPAY_LEDGER_EVENT_SIG: &str = "PaymentLogged(address,address,uint256,bytes32,uint256)";
 const MULTI_LEDGER_EVENT_SIG: &str = "PaymentLogged(address,address,address,uint256,bytes32)";
@@ -48,7 +51,15 @@ struct WsSubscriptionEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct WsSubscriptionParams {
+    subscription: Option<String>,
     result: Option<RawRpcLog>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsSubscribeAckEnvelope {
+    id: Option<serde_json::Value>,
+    result: Option<serde_json::Value>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -106,17 +117,57 @@ impl LogDeduplicator {
     }
 }
 
-/// Extract a non-removed `RawRpcLog` from a JSON-RPC `eth_subscription` WebSocket frame.
-pub fn parse_ws_subscription_log(raw_text: &str) -> Option<RawRpcLog> {
+/// Parse a JSON-RPC response frame for an `eth_subscribe` request with `expected_id`.
+/// Returns `None` if the frame is not a response for `expected_id`, `Some(Ok(sub_id))` on
+/// valid acknowledgement, or `Some(Err(reason))` if rejected or malformed.
+pub fn parse_ws_subscribe_ack(
+    raw_text: &str,
+    expected_id: u64,
+) -> Option<Result<String, &'static str>> {
+    let envelope: WsSubscribeAckEnvelope = serde_json::from_str(raw_text).ok()?;
+    let id_matches = envelope
+        .id
+        .as_ref()
+        .and_then(|v| v.as_u64())
+        .is_some_and(|id| id == expected_id);
+    if !id_matches {
+        return None;
+    }
+    if envelope.error.is_some() {
+        return Some(Err("ws eth_subscribe rejected by RPC"));
+    }
+    match envelope.result.and_then(|v| v.as_str().map(str::to_string)) {
+        Some(sub_id) if !sub_id.trim().is_empty() => Some(Ok(sub_id)),
+        _ => Some(Err("ws eth_subscribe returned invalid subscription id")),
+    }
+}
+
+/// Extract a non-removed `RawRpcLog` from a JSON-RPC `eth_subscription` WebSocket frame,
+/// optionally requiring the notification's `params.subscription` to match `expected_sub_id`.
+pub fn parse_ws_subscription_log_for_sub(
+    raw_text: &str,
+    expected_sub_id: Option<&str>,
+) -> Option<RawRpcLog> {
     let envelope: WsSubscriptionEnvelope = serde_json::from_str(raw_text).ok()?;
     if envelope.method.as_deref() != Some("eth_subscription") {
         return None;
     }
-    let log = envelope.params?.result?;
+    let params = envelope.params?;
+    if let Some(expected) = expected_sub_id {
+        if params.subscription.as_deref() != Some(expected) {
+            return None;
+        }
+    }
+    let log = params.result?;
     if log.removed == Some(true) {
         return None;
     }
     Some(log)
+}
+
+/// Extract a non-removed `RawRpcLog` from a JSON-RPC `eth_subscription` WebSocket frame.
+pub fn parse_ws_subscription_log(raw_text: &str) -> Option<RawRpcLog> {
+    parse_ws_subscription_log_for_sub(raw_text, None)
 }
 
 /// Build a stable deduplication key for a raw RPC log.
@@ -326,15 +377,18 @@ async fn run_ws_indexer_with_catchup(
     let mut next_block: Option<u64> = None;
 
     loop {
+        let mut session_acked = false;
         match run_single_ws_session(
+            client,
+            config,
             ws_url,
-            config.monad_chain_id,
             addresses,
             topics,
             hub,
             metrics,
             dedup,
             &mut next_block,
+            &mut session_acked,
         )
         .await
         {
@@ -344,11 +398,14 @@ async fn run_ws_indexer_with_catchup(
             Err(reason) => {
                 metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
                 warn!(reason = %reason, "Monad WS eth_subscribe session ended; running HTTP catch-up");
+                if session_acked {
+                    backoff_ms = WS_RECONNECT_INITIAL_MS;
+                }
             }
         }
 
         // Catch up any blocks missed while the WebSocket was down.
-        http_catchup_once(
+        let _ = http_catchup_to_head(
             client,
             config,
             addresses,
@@ -370,14 +427,16 @@ async fn run_ws_indexer_with_catchup(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_ws_session(
+    client: &reqwest::Client,
+    config: &GatewayConfig,
     ws_url: &str,
-    chain_id: u64,
     addresses: &[String],
     topics: &[String],
     hub: &PaymentHub,
     metrics: &GatewayMetrics,
     dedup: &mut LogDeduplicator,
     next_block: &mut Option<u64>,
+    session_acked: &mut bool,
 ) -> Result<(), &'static str> {
     let (ws_stream, _) = tokio::time::timeout(
         Duration::from_secs(10),
@@ -400,41 +459,100 @@ async fn run_single_ws_session(
             }
         ]
     });
-    ws_tx
-        .send(WsMessage::Text(sub_req.to_string()))
-        .await
-        .map_err(|_| "ws subscribe send error")?;
+    tokio::time::timeout(
+        WS_RPC_WRITE_TIMEOUT,
+        ws_tx.send(WsMessage::Text(sub_req.to_string())),
+    )
+    .await
+    .map_err(|_| "ws subscribe write timeout")?
+    .map_err(|_| "ws subscribe send error")?;
 
-    let mut ping_interval = tokio::time::interval(WS_RPC_PING_INTERVAL);
-    ping_interval.tick().await;
-
-    loop {
+    // Await the JSON-RPC acknowledgement for id=1 before treating the subscription as active.
+    let ack_deadline = tokio::time::sleep(WS_SUBSCRIBE_ACK_TIMEOUT);
+    tokio::pin!(ack_deadline);
+    let subscription_id = loop {
         tokio::select! {
-            _ = ping_interval.tick() => {
-                if ws_tx.send(WsMessage::Ping(Vec::new())).await.is_err() {
-                    return Err("ws ping send failed");
-                }
-            }
-            frame = tokio::time::timeout(WS_RPC_READ_TIMEOUT, ws_rx.next()) => {
+            _ = &mut ack_deadline => return Err("ws subscribe ack timeout"),
+            frame = ws_rx.next() => {
                 let msg = match frame {
-                    Ok(Some(Ok(m))) => m,
-                    Ok(Some(Err(_))) => return Err("ws read error"),
-                    Ok(None) => return Err("ws closed by peer"),
-                    Err(_) => return Err("ws read idle timeout"),
+                    Some(Ok(m)) => m,
+                    Some(Err(_)) => return Err("ws read error awaiting subscribe ack"),
+                    None => return Err("ws closed before subscribe ack"),
                 };
                 match msg {
                     WsMessage::Text(text) => {
-                        if let Some(raw_log) = parse_ws_subscription_log(text.as_str()) {
+                        if let Some(ack) = parse_ws_subscribe_ack(text.as_str(), 1) {
+                            break ack?;
+                        }
+                    }
+                    WsMessage::Ping(payload) => {
+                        tokio::time::timeout(WS_RPC_WRITE_TIMEOUT, ws_tx.send(WsMessage::Pong(payload)))
+                            .await
+                            .map_err(|_| "ws pong write timeout")?
+                            .map_err(|_| "ws pong send failed")?;
+                    }
+                    WsMessage::Close(_) => return Err("ws closed before subscribe ack"),
+                    _ => {}
+                }
+            }
+        }
+    };
+    *session_acked = true;
+
+    // Now that the live WS subscription is active and buffering new logs, replay any
+    // contiguous blocks missed prior to this subscription so zero blocks are skipped.
+    let catchup_complete = http_catchup_to_head(
+        client, config, addresses, topics, hub, metrics, dedup, next_block,
+    )
+    .await;
+
+    let mut ping_interval = tokio::time::interval(WS_RPC_PING_INTERVAL);
+    ping_interval.tick().await;
+    // Independent read deadline: refreshed ONLY on inbound frames, never on outgoing pings.
+    let read_deadline = tokio::time::sleep(WS_RPC_READ_TIMEOUT);
+    tokio::pin!(read_deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut read_deadline => {
+                return Err("ws read idle timeout");
+            }
+            _ = ping_interval.tick() => {
+                tokio::time::timeout(WS_RPC_WRITE_TIMEOUT, ws_tx.send(WsMessage::Ping(Vec::new())))
+                    .await
+                    .map_err(|_| "ws ping write timeout")?
+                    .map_err(|_| "ws ping send failed")?;
+            }
+            frame = ws_rx.next() => {
+                let msg = match frame {
+                    Some(Ok(m)) => m,
+                    Some(Err(_)) => return Err("ws read error"),
+                    None => return Err("ws closed by peer"),
+                };
+                read_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + WS_RPC_READ_TIMEOUT);
+                match msg {
+                    WsMessage::Text(text) => {
+                        if let Some(raw_log) = parse_ws_subscription_log_for_sub(
+                            text.as_str(),
+                            Some(subscription_id.as_str()),
+                        ) {
                             let is_new = log_dedup_key(&raw_log)
                                 .map(|k| dedup.mark_if_new(k))
                                 .unwrap_or(true);
                             if !is_new {
                                 continue;
                             }
-                            if let Some(event) = decode_payment_log(&raw_log, chain_id) {
+                            if let Some(event) = decode_payment_log(&raw_log, config.monad_chain_id) {
                                 let blk = event.block_number;
                                 metrics.indexer_head_block.fetch_max(blk, Ordering::Relaxed);
-                                *next_block = Some(next_block.map_or(blk + 1, |cur| cur.max(blk + 1)));
+                                // Only advance the contiguous cursor when HTTP catch-up completed
+                                // for this live session, and stop at `blk` (never `blk + 1`) so a
+                                // mid-block disconnect re-scans `blk` and deduplicates safely.
+                                if catchup_complete {
+                                    *next_block = Some(next_block.map_or(blk, |cur| cur.max(blk)));
+                                }
                                 metrics.indexer_logs_processed.fetch_add(1, Ordering::Relaxed);
                                 metrics.indexer_ws_events.fetch_add(1, Ordering::Relaxed);
                                 hub.publish(event);
@@ -442,9 +560,10 @@ async fn run_single_ws_session(
                         }
                     }
                     WsMessage::Ping(payload) => {
-                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
-                            return Err("ws pong send failed");
-                        }
+                        tokio::time::timeout(WS_RPC_WRITE_TIMEOUT, ws_tx.send(WsMessage::Pong(payload)))
+                            .await
+                            .map_err(|_| "ws pong write timeout")?
+                            .map_err(|_| "ws pong send failed")?;
                     }
                     WsMessage::Close(_) => return Err("ws close frame received"),
                     _ => {}
@@ -468,7 +587,7 @@ async fn run_http_poll_loop(
     let mut next_block: Option<u64> = None;
 
     loop {
-        http_catchup_once(
+        let _ = http_catchup_once(
             client,
             config,
             addresses,
@@ -483,6 +602,39 @@ async fn run_http_poll_loop(
     }
 }
 
+/// Drain contiguous HTTP `eth_getLogs` batches up to the current chain head (bounded by
+/// `MAX_HTTP_CATCHUP_BATCHES`). Returns `true` only when the cursor reached `head + 1`.
+#[allow(clippy::too_many_arguments)]
+async fn http_catchup_to_head(
+    client: &reqwest::Client,
+    config: &GatewayConfig,
+    addresses: &[String],
+    topics: &[String],
+    hub: &PaymentHub,
+    metrics: &GatewayMetrics,
+    dedup: &mut LogDeduplicator,
+    next_block: &mut Option<u64>,
+) -> bool {
+    for _ in 0..MAX_HTTP_CATCHUP_BATCHES {
+        match http_catchup_once(
+            client, config, addresses, topics, hub, metrics, dedup, next_block,
+        )
+        .await
+        {
+            HttpCatchupOutcome::CaughtUp => return true,
+            HttpCatchupOutcome::MoreRemaining => continue,
+            HttpCatchupOutcome::RpcError => return false,
+        }
+    }
+    false
+}
+
+enum HttpCatchupOutcome {
+    CaughtUp,
+    MoreRemaining,
+    RpcError,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn http_catchup_once(
     client: &reqwest::Client,
@@ -493,7 +645,7 @@ async fn http_catchup_once(
     metrics: &GatewayMetrics,
     dedup: &mut LogDeduplicator,
     next_block: &mut Option<u64>,
-) {
+) -> HttpCatchupOutcome {
     match fetch_block_number(client, &config.monad_rpc_url).await {
         Ok(head) => {
             metrics
@@ -503,7 +655,7 @@ async fn http_catchup_once(
                 Some(b) => b,
                 None => {
                     *next_block = Some(head);
-                    return;
+                    return HttpCatchupOutcome::CaughtUp;
                 }
             };
 
@@ -527,17 +679,26 @@ async fn http_catchup_once(
                             }
                         }
                         *next_block = Some(end + 1);
+                        if end < head {
+                            HttpCatchupOutcome::MoreRemaining
+                        } else {
+                            HttpCatchupOutcome::CaughtUp
+                        }
                     }
                     Err(err) => {
                         metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
                         warn!(error = %err, from = start, to = end, "eth_getLogs failed");
+                        HttpCatchupOutcome::RpcError
                     }
                 }
+            } else {
+                HttpCatchupOutcome::CaughtUp
             }
         }
         Err(err) => {
             metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, "eth_blockNumber failed");
+            HttpCatchupOutcome::RpcError
         }
     }
 }
