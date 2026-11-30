@@ -45,6 +45,21 @@ const tokenMetadataCache = new TtlLruCache<Eip2612TokenMetadata>(
 const permitNonceCache = new TtlLruCache<bigint>(128, PERMIT_NONCE_TTL_MS);
 
 /**
+ * Monotonic generation counter incremented by `clearPreflightCache()` so any
+ * in-flight RPC read started before an RPC switch or wallet reset cannot write
+ * stale data back into the freshly cleared cache.
+ */
+let cacheEpoch = 0;
+
+function isDefinitiveMissingVersionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const code = (err as {code?: unknown}).code;
+  return code === 'CALL_EXCEPTION' || code === 'BAD_DATA';
+}
+
+/**
  * Fetch fee data with short TTL caching (15s) and single-flight coalescing.
  * Call `warmFeeData(provider)` when opening the Send screen so tap confirmation
  * has a hot fee snapshot ready in <1ms.
@@ -53,6 +68,7 @@ export async function getCachedFeeData(
   provider: Pick<ethers.Provider, 'getFeeData'>,
   cacheKey = 'default',
 ): Promise<CachedFeeSnapshot> {
+  const epoch = cacheEpoch;
   return feeDataCache.getOrLoad(cacheKey, async () => {
     const fee = await provider.getFeeData();
     return {
@@ -62,7 +78,7 @@ export async function getCachedFeeData(
         maxPriorityFeePerGas: fee.maxPriorityFeePerGas ?? null,
         fetchedAt: Date.now(),
       },
-      cacheable: true,
+      cacheable: epoch === cacheEpoch,
       ttlMs: FEE_DATA_TTL_MS,
     };
   });
@@ -98,6 +114,7 @@ export async function getCachedEip2612Metadata(
     return cached.value;
   }
 
+  const epoch = cacheEpoch;
   try {
     return await tokenMetadataCache.getOrLoad(key, async () => {
       const token = new ethers.Contract(tokenAddress, ERC20_PERMIT_META_ABI, runner);
@@ -116,14 +133,17 @@ export async function getCachedEip2612Metadata(
       }
 
       let version = '1';
+      let versionDefinitive = true;
       if (typeof token.version === 'function') {
         try {
           const v = (await token.version()) as unknown;
           if (typeof v === 'string' && v.trim()) {
             version = v;
           }
-        } catch {
-          // Most EIP-2612 tokens (OpenZeppelin ERC20Permit) omit version() and use "1".
+        } catch (err) {
+          // Only cache default "1" long-term when the contract definitively reverts
+          // or returns empty data for version(). Transient RPC errors stay uncached.
+          versionDefinitive = isDefinitiveMissingVersionError(err);
         }
       }
 
@@ -134,7 +154,7 @@ export async function getCachedEip2612Metadata(
           chainId,
           domainSeparator: domainRes.value,
         },
-        cacheable: true,
+        cacheable: versionDefinitive && epoch === cacheEpoch,
         ttlMs: TOKEN_METADATA_TTL_MS,
       };
     });
@@ -154,10 +174,15 @@ export async function getCachedPermitNonce(
   chainId: bigint,
 ): Promise<bigint> {
   const key = `${chainId.toString()}:${tokenAddress.trim().toLowerCase()}:${ownerAddress.trim().toLowerCase()}`;
+  const epoch = cacheEpoch;
   return permitNonceCache.getOrLoad(key, async () => {
     const token = new ethers.Contract(tokenAddress, ERC20_PERMIT_META_ABI, runner);
     const nonce = (await token.nonces(ownerAddress)) as bigint;
-    return {value: BigInt(nonce), cacheable: true, ttlMs: PERMIT_NONCE_TTL_MS};
+    return {
+      value: BigInt(nonce),
+      cacheable: epoch === cacheEpoch,
+      ttlMs: PERMIT_NONCE_TTL_MS,
+    };
   });
 }
 
@@ -200,6 +225,7 @@ export async function warmErc20PermitPreflight(
  * Clear all preflight caches (called on wallet reset or network change).
  */
 export function clearPreflightCache(): void {
+  cacheEpoch += 1;
   feeDataCache.clear();
   tokenMetadataCache.clear();
   permitNonceCache.clear();
