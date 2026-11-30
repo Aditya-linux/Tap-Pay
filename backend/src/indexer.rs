@@ -499,12 +499,11 @@ async fn run_single_ws_session(
     };
     *session_acked = true;
 
-    // Now that the live WS subscription is active and buffering new logs, replay any
-    // contiguous blocks missed prior to this subscription so zero blocks are skipped.
-    let catchup_complete = http_catchup_to_head(
-        client, config, addresses, topics, hub, metrics, dedup, next_block,
-    )
-    .await;
+    // Interleave incremental HTTP catch-up with live WS reads and heartbeats until
+    // the contiguous cursor reaches head, retrying automatically on transient RPC errors.
+    let mut catchup_complete = false;
+    let mut catchup_interval = tokio::time::interval(Duration::from_millis(config.indexer_poll_ms));
+    catchup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut ping_interval = tokio::time::interval(WS_RPC_PING_INTERVAL);
     ping_interval.tick().await;
@@ -522,6 +521,17 @@ async fn run_single_ws_session(
                     .await
                     .map_err(|_| "ws ping write timeout")?
                     .map_err(|_| "ws ping send failed")?;
+            }
+            _ = catchup_interval.tick(), if !catchup_complete => {
+                if matches!(
+                    http_catchup_once(
+                        client, config, addresses, topics, hub, metrics, dedup, next_block,
+                    )
+                    .await,
+                    HttpCatchupOutcome::CaughtUp
+                ) {
+                    catchup_complete = true;
+                }
             }
             frame = ws_rx.next() => {
                 let msg = match frame {
