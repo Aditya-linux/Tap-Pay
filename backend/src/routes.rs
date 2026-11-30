@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -16,13 +16,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::cache::EdgeCache;
-use crate::config::{is_valid_evm_address, GatewayConfig};
-use crate::hub::PaymentHub;
+use crate::config::{is_valid_bytes32, is_valid_evm_address, GatewayConfig};
+use crate::hub::{PaymentHub, PaymentLoggedEvent};
 use crate::metrics::GatewayMetrics;
 use crate::relayer::{PermitRelayRequest, RelayerPool};
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_AMOUNT_WEI_LEN: usize = 39;
+const MAX_TOKEN_SYMBOL_LEN: usize = 16;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -54,6 +56,30 @@ struct WsSubscribeMessage {
     session_id_hash: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimisticPushRequest {
+    pub chain_id: u64,
+    pub tx_hash: String,
+    pub from: String,
+    pub to: String,
+    pub token: Option<String>,
+    pub token_symbol: Option<String>,
+    pub amount_wei: String,
+    pub session_id_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcTxLookupResponse {
+    result: Option<RpcTxObject>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcTxObject {
+    from: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -62,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/username/:handle", get(resolve_username_handler))
         .route("/v1/address/:address", get(reverse_resolve_handler))
         .route("/v1/relay/permit", post(relay_permit_handler))
+        .route("/v1/tx/optimistic", post(optimistic_push_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -223,6 +250,283 @@ async fn relay_permit_handler(
             Json(serde_json::json!({ "error": err })),
         ),
     }
+}
+
+async fn optimistic_push_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    Json(payload): Json<OptimisticPushRequest>,
+) -> impl IntoResponse {
+    let client_key = extract_client_key(&headers, peer, state.config.trust_proxy_headers);
+    if !state.cache.allow_request(&client_key).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Rate limit exceeded" })),
+        );
+    }
+
+    if !state.config.optimistic_push_enabled {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({
+                "error": "Two-stage optimistic push is not enabled on this gateway"
+            })),
+        );
+    }
+
+    if payload.chain_id != state.config.monad_chain_id {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Unsupported chainId" })),
+        );
+    }
+
+    if !is_valid_bytes32(&payload.tx_hash) {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid txHash" })),
+        );
+    }
+
+    if !is_valid_evm_address(&payload.from) || !is_valid_evm_address(&payload.to) {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid from or to address" })),
+        );
+    }
+
+    let from_norm = payload.from.trim().to_lowercase();
+    let to_norm = payload.to.trim().to_lowercase();
+    if from_norm == to_norm {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Self-payment is not allowed" })),
+        );
+    }
+
+    let token_norm = match payload.token.as_deref() {
+        Some(t) if !is_valid_evm_address(t) => {
+            state
+                .metrics
+                .optimistic_pushes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid token address" })),
+            );
+        }
+        Some(t) => Some(t.trim().to_lowercase()),
+        None => None,
+    };
+
+    let token_symbol_norm = match payload.token_symbol.as_deref() {
+        Some(sym) => {
+            let trimmed = sym.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_TOKEN_SYMBOL_LEN
+                || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                state
+                    .metrics
+                    .optimistic_pushes_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Invalid tokenSymbol" })),
+                );
+            }
+            Some(trimmed.to_ascii_uppercase())
+        }
+        None => None,
+    };
+
+    let session_norm = match payload.session_id_hash.as_deref() {
+        Some(s) if !is_valid_bytes32(s) => {
+            state
+                .metrics
+                .optimistic_pushes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid sessionIdHash" })),
+            );
+        }
+        Some(s) => Some(s.trim().to_lowercase()),
+        None => None,
+    };
+
+    if payload.amount_wei.is_empty()
+        || payload.amount_wei.len() > MAX_AMOUNT_WEI_LEN
+        || !payload.amount_wei.bytes().all(|b| b.is_ascii_digit())
+    {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid amountWei" })),
+        );
+    }
+
+    let amount = match payload.amount_wei.parse::<u128>() {
+        Ok(v) if v > 0 => v,
+        _ => {
+            state
+                .metrics
+                .optimistic_pushes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid amountWei" })),
+            );
+        }
+    };
+
+    if amount > state.config.optimistic_max_amount_wei {
+        state
+            .metrics
+            .optimistic_pushes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Amount exceeds optimistic confirmation cap; await on-chain finality"
+            })),
+        );
+    }
+
+    let tx_hash_norm = payload.tx_hash.trim().to_lowercase();
+    if state.hub.is_optimistic_tx_seen(&tx_hash_norm) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Optimistic push already processed for txHash" })),
+        );
+    }
+
+    match verify_tx_on_monad_rpc(&state.config.monad_rpc_url, &tx_hash_norm, &from_norm).await {
+        Ok(true) => {}
+        Ok(false) => {
+            state
+                .metrics
+                .optimistic_pushes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "Transaction not found on Monad RPC or sender mismatch"
+                })),
+            );
+        }
+        Err(_) => {
+            state
+                .metrics
+                .optimistic_pushes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": "Failed to verify transaction on Monad RPC" })),
+            );
+        }
+    }
+
+    if !state.hub.try_mark_optimistic_tx(&tx_hash_norm) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Optimistic push already processed for txHash" })),
+        );
+    }
+
+    let event = PaymentLoggedEvent::optimistic(
+        payload.chain_id,
+        from_norm,
+        to_norm,
+        token_norm,
+        token_symbol_norm,
+        amount.to_string(),
+        session_norm,
+        tx_hash_norm,
+    );
+    let delivered = state.hub.publish(event);
+    state
+        .metrics
+        .optimistic_pushes_accepted
+        .fetch_add(1, Ordering::Relaxed);
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "status": "pushed",
+            "delivered": delivered,
+            "finalized": false
+        })),
+    )
+}
+
+fn rpc_http_client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .pool_max_idle_per_host(64)
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or("http client build error")
+}
+
+/// Authoritatively verify that `tx_hash` is known to the configured Monad RPC node
+/// and originates from `expected_from` before emitting a stage-1 optimistic push.
+async fn verify_tx_on_monad_rpc(
+    rpc_url: &str,
+    tx_hash: &str,
+    expected_from: &str,
+) -> Result<bool, &'static str> {
+    let client = rpc_http_client()?;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionByHash",
+        "params": [tx_hash]
+    });
+    let resp: RpcTxLookupResponse = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| "rpc request failed")?
+        .json()
+        .await
+        .map_err(|_| "rpc json decode failed")?;
+    if resp.error.is_some() {
+        return Err("rpc returned error");
+    }
+    let Some(tx) = resp.result else {
+        return Ok(false);
+    };
+    let Some(rpc_from) = tx.from else {
+        return Ok(false);
+    };
+    Ok(rpc_from.trim().to_lowercase() == expected_from)
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {

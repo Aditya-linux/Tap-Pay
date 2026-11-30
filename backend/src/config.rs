@@ -4,6 +4,7 @@ use std::env;
 pub struct GatewayConfig {
     pub port: u16,
     pub monad_rpc_url: String,
+    pub monad_ws_rpc_url: Option<String>,
     pub monad_chain_id: u64,
     pub tappay_ledger_address: Option<String>,
     pub multi_token_ledger_address: Option<String>,
@@ -15,7 +16,13 @@ pub struct GatewayConfig {
     pub trust_proxy_headers: bool,
     pub relayer_shard_addresses: Vec<String>,
     pub relayer_submission_enabled: bool,
+    pub optimistic_push_enabled: bool,
+    pub optimistic_max_amount_wei: u128,
 }
+
+/// Default cap for two-stage optimistic push (20 AUSD/USDC in 6-decimal units).
+/// High-value payments must always wait for on-chain block finality.
+pub const DEFAULT_OPTIMISTIC_MAX_AMOUNT_WEI: u128 = 20_000_000;
 
 impl GatewayConfig {
     pub fn from_env() -> Self {
@@ -29,6 +36,9 @@ impl GatewayConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "https://rpc.monad.xyz".to_string());
+
+        let monad_ws_rpc_url =
+            opt_non_empty_env("MONAD_WS_RPC_URL").filter(|v| is_allowed_ws_url(v));
 
         let monad_chain_id = env::var("MONAD_CHAIN_ID")
             .ok()
@@ -59,10 +69,17 @@ impl GatewayConfig {
 
         let trust_proxy_headers = env_bool("TRUST_PROXY_HEADERS", false);
         let relayer_submission_enabled = env_bool("RELAYER_SUBMISSION_ENABLED", false);
+        let optimistic_push_enabled = env_bool("OPTIMISTIC_PUSH_ENABLED", false);
+        let optimistic_max_amount_wei = env::var("OPTIMISTIC_MAX_AMOUNT_WEI")
+            .ok()
+            .and_then(|v| v.trim().parse::<u128>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_OPTIMISTIC_MAX_AMOUNT_WEI);
 
         Self {
             port,
             monad_rpc_url,
+            monad_ws_rpc_url,
             monad_chain_id,
             tappay_ledger_address: opt_address_env("TAPPAY_LEDGER_ADDRESS"),
             multi_token_ledger_address: opt_address_env("MULTI_TOKEN_LEDGER_ADDRESS"),
@@ -74,8 +91,28 @@ impl GatewayConfig {
             trust_proxy_headers,
             relayer_shard_addresses,
             relayer_submission_enabled,
+            optimistic_push_enabled,
+            optimistic_max_amount_wei,
         }
     }
+}
+
+/// Permit `wss://` everywhere and plaintext `ws://` strictly for loopback testing/dev.
+pub fn is_allowed_ws_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("wss://") && lower.len() > "wss://".len() {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("ws://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return host == "127.0.0.1"
+            || host.starts_with("127.0.0.1:")
+            || host == "localhost"
+            || host.starts_with("localhost:")
+            || host == "[::1]"
+            || host.starts_with("[::1]:");
+    }
+    false
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
