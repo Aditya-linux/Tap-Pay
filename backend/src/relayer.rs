@@ -284,8 +284,14 @@ impl RelayerPool {
         Ok(attempt)
     }
 
-    fn record_session_if_new(&self, session_hash: &str) -> bool {
+    fn record_session_if_new(&self, session_hash: &str) -> Result<(), &'static str> {
         let now = Instant::now();
+        // Fast-path duplicate check before any eviction so an active entry is never evicted by its own retry.
+        if let Some(existing) = self.seen_sessions.get(session_hash) {
+            if now.duration_since(*existing) < SEEN_SESSION_TTL {
+                return Err("Duplicate sessionIdHash already queued");
+            }
+        }
         if self.seen_sessions.len() >= MAX_SEEN_SESSIONS {
             let expired: Vec<String> = self
                 .seen_sessions
@@ -296,28 +302,23 @@ impl RelayerPool {
             for key in expired {
                 self.seen_sessions.remove(&key);
             }
+            // Fail closed if the dedup cache is still full of unexpired sessions so no active
+            // session can be evicted and replayed.
             if self.seen_sessions.len() >= MAX_SEEN_SESSIONS {
-                let oldest = self
-                    .seen_sessions
-                    .iter()
-                    .min_by_key(|entry| *entry.value())
-                    .map(|entry| entry.key().clone());
-                if let Some(key) = oldest {
-                    self.seen_sessions.remove(&key);
-                }
+                return Err("Relayer session dedup cache is full; retry shortly");
             }
         }
         match self.seen_sessions.entry(session_hash.to_string()) {
             Entry::Occupied(mut occ) => {
                 if now.duration_since(*occ.get()) < SEEN_SESSION_TTL {
-                    return false;
+                    return Err("Duplicate sessionIdHash already queued");
                 }
                 *occ.get_mut() = now;
-                true
+                Ok(())
             }
             Entry::Vacant(vac) => {
                 vac.insert(now);
-                true
+                Ok(())
             }
         }
     }
@@ -345,11 +346,11 @@ impl RelayerPool {
             return Err("No relayer shards configured (set RELAYER_SHARD_ADDRESSES)".to_string());
         }
 
-        if !self.record_session_if_new(&normalized_req.session_id_hash) {
+        if let Err(err) = self.record_session_if_new(&normalized_req.session_id_hash) {
             self.metrics
                 .relayer_requests_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("Duplicate sessionIdHash already queued".to_string());
+            return Err(err.to_string());
         }
 
         let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.shards.len();
