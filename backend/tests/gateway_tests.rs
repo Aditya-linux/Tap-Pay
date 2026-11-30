@@ -3,12 +3,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 use tower::ServiceExt;
 
 use tappay_gateway::cache::EdgeCache;
-use tappay_gateway::config::GatewayConfig;
+use tappay_gateway::config::{is_allowed_ws_url, GatewayConfig, DEFAULT_OPTIMISTIC_MAX_AMOUNT_WEI};
 use tappay_gateway::hub::{PaymentHub, PaymentLoggedEvent};
-use tappay_gateway::indexer::{decode_payment_log, topic_hash, RawRpcLog};
+use tappay_gateway::indexer::{
+    decode_payment_log, log_dedup_key, parse_ws_subscription_log, topic_hash, LogDeduplicator,
+    RawRpcLog,
+};
 use tappay_gateway::metrics::GatewayMetrics;
 use tappay_gateway::relayer::{PermitRelayRequest, RelayerPool};
 use tappay_gateway::routes::{build_router, AppState};
@@ -23,6 +28,7 @@ fn test_config(rate_limit: u32) -> GatewayConfig {
     GatewayConfig {
         port: 0,
         monad_rpc_url: "https://rpc.monad.xyz".to_string(),
+        monad_ws_rpc_url: None,
         monad_chain_id: 143,
         tappay_ledger_address: None,
         multi_token_ledger_address: None,
@@ -34,6 +40,8 @@ fn test_config(rate_limit: u32) -> GatewayConfig {
         trust_proxy_headers: false,
         relayer_shard_addresses: vec![SHARD_1.to_string(), SHARD_2.to_string()],
         relayer_submission_enabled: false,
+        optimistic_push_enabled: false,
+        optimistic_max_amount_wei: DEFAULT_OPTIMISTIC_MAX_AMOUNT_WEI,
     }
 }
 
@@ -90,6 +98,8 @@ fn indexer_decodes_tappay_and_multitoken_logs() {
         data: format!("0x{amount_hex}{session}{ts_hex}"),
         transaction_hash: Some(format!("0x{}", "11".repeat(32))),
         block_number: Some("0x2a".to_string()),
+        log_index: Some("0x0".to_string()),
+        removed: Some(false),
     };
 
     let decoded_mon = decode_payment_log(&tappay_log, 143).expect("should decode TapPayLedger log");
@@ -110,6 +120,8 @@ fn indexer_decodes_tappay_and_multitoken_logs() {
         data: format!("0x{amount_hex}{session}"),
         transaction_hash: Some(format!("0x{}", "22".repeat(32))),
         block_number: Some("0x64".to_string()),
+        log_index: Some("0x1".to_string()),
+        removed: Some(false),
     };
 
     let decoded_erc20 =
@@ -349,4 +361,242 @@ async fn relay_permit_endpoint_returns_501_until_submission_worker_is_enabled() 
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[test]
+fn ws_url_validation_and_subscription_log_deduplication() {
+    assert!(is_allowed_ws_url("wss://monad-mainnet.example.com/ws"));
+    assert!(is_allowed_ws_url("ws://127.0.0.1:8546"));
+    assert!(is_allowed_ws_url("ws://localhost:8546/ws"));
+    assert!(!is_allowed_ws_url("ws://rpc.monad.xyz"));
+    assert!(!is_allowed_ws_url("ws://localhost.evil.com/ws"));
+    assert!(!is_allowed_ws_url("https://rpc.monad.xyz"));
+
+    let session = "ee".repeat(32);
+    let amount_hex = format!("{:064x}", 12_500_000u128);
+    let tx_hash = format!("0x{}", "99".repeat(32));
+    let ws_frame = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {
+            "subscription": "0xsub1",
+            "result": {
+                "address": ADDR_A,
+                "topics": [
+                    topic_hash("PaymentLogged(address,address,address,uint256,bytes32)"),
+                    pad_address_topic(ADDR_A),
+                    pad_address_topic(ADDR_B),
+                    pad_address_topic(TOKEN_AUSD)
+                ],
+                "data": format!("0x{amount_hex}{session}"),
+                "transactionHash": tx_hash,
+                "blockNumber": "0x100",
+                "logIndex": "0x2",
+                "removed": false
+            }
+        }
+    })
+    .to_string();
+
+    let raw = parse_ws_subscription_log(&ws_frame).expect("should parse eth_subscription log");
+    let decoded = decode_payment_log(&raw, 143).expect("should decode WS PaymentLogged");
+    assert_eq!(decoded.amount_wei, "12500000");
+    assert_eq!(decoded.block_number, 256);
+
+    // Removed/reorged logs must be ignored
+    let removed_frame = ws_frame.replace("\"removed\":false", "\"removed\":true");
+    assert!(parse_ws_subscription_log(&removed_frame).is_none());
+
+    // Bounded FIFO deduplicator prevents duplicate delivery across WS + HTTP catch-up
+    let mut dedup = LogDeduplicator::new(2);
+    let key = log_dedup_key(&raw).expect("dedup key");
+    assert!(dedup.mark_if_new(key.clone()));
+    assert!(!dedup.mark_if_new(key));
+    assert!(dedup.mark_if_new("tx2:0x0".to_string()));
+    assert!(dedup.mark_if_new("tx3:0x0".to_string()));
+    assert_eq!(dedup.len(), 2);
+}
+
+#[tokio::test]
+async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() {
+    let valid_tx = format!("0x{}", "aa".repeat(32));
+    let unknown_tx = format!("0x{}", "ff".repeat(32));
+    let valid_tx_for_rpc = valid_tx.clone();
+
+    // Start a local mock Monad JSON-RPC server answering eth_getTransactionByHash
+    let mock_rpc = Router::new().route(
+        "/",
+        post(move |Json(req): Json<serde_json::Value>| {
+            let expected_tx = valid_tx_for_rpc.clone();
+            async move {
+                let requested = req["params"][0].as_str().unwrap_or_default().to_lowercase();
+                if requested == expected_tx {
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "hash": expected_tx,
+                            "from": ADDR_A
+                        }
+                    }))
+                } else {
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": null
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_rpc).await.unwrap();
+    });
+
+    // 1. Disabled by default -> 501 Not Implemented
+    let disabled_cfg = test_config(20);
+    let metrics = Arc::new(GatewayMetrics::new());
+    let hub = Arc::new(PaymentHub::new(Arc::clone(&metrics)));
+    let cache = Arc::new(EdgeCache::new(&disabled_cfg, Arc::clone(&metrics)).await);
+    let relayer = Arc::new(RelayerPool::new(
+        143,
+        disabled_cfg.relayer_shard_addresses.clone(),
+        Arc::clone(&metrics),
+    ));
+    let disabled_app = build_router(AppState {
+        config: disabled_cfg,
+        hub,
+        cache,
+        relayer,
+        metrics,
+    });
+    let payload = serde_json::json!({
+        "chainId": 143,
+        "txHash": valid_tx,
+        "from": ADDR_A,
+        "to": ADDR_B,
+        "token": TOKEN_AUSD,
+        "tokenSymbol": "AUSD",
+        "amountWei": "5000000",
+        "sessionIdHash": format!("0x{}", "cc".repeat(32)),
+    });
+    let resp = disabled_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+    // 2. Enabled with mock RPC -> verify cap rejection, RPC verification, WS fan-out, and dedup
+    let mut cfg = test_config(50);
+    cfg.monad_rpc_url = format!("http://{rpc_addr}/");
+    cfg.optimistic_push_enabled = true;
+    cfg.optimistic_max_amount_wei = 20_000_000;
+
+    let metrics = Arc::new(GatewayMetrics::new());
+    let hub = Arc::new(PaymentHub::new(Arc::clone(&metrics)));
+    let cache = Arc::new(EdgeCache::new(&cfg, Arc::clone(&metrics)).await);
+    let relayer = Arc::new(RelayerPool::new(
+        143,
+        cfg.relayer_shard_addresses.clone(),
+        Arc::clone(&metrics),
+    ));
+    let mut rx = hub.subscribe(ADDR_B);
+    let app = build_router(AppState {
+        config: cfg,
+        hub,
+        cache,
+        relayer,
+        metrics,
+    });
+
+    // Over cap -> 400 Bad Request
+    let over_cap = serde_json::json!({
+        "chainId": 143,
+        "txHash": valid_tx,
+        "from": ADDR_A,
+        "to": ADDR_B,
+        "amountWei": "25000000",
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(over_cap.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Unknown tx on RPC -> 422 Unprocessable Entity
+    let unknown_payload = serde_json::json!({
+        "chainId": 143,
+        "txHash": unknown_tx,
+        "from": ADDR_A,
+        "to": ADDR_B,
+        "amountWei": "5000000",
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(unknown_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Valid tx verified on RPC -> 202 Accepted + stage-1 WS event pushed
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let pushed = rx
+        .recv()
+        .await
+        .expect("receiver should receive stage-1 event");
+    assert_eq!(pushed.event_type, "tx_pending_verified");
+    assert_eq!(pushed.finalized, Some(false));
+    assert_eq!(pushed.amount_wei, "5000000");
+    assert_eq!(pushed.tx_hash, valid_tx);
+
+    // Duplicate push for same txHash -> 409 Conflict
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }

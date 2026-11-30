@@ -1,9 +1,12 @@
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{info, warn};
 
 use crate::config::GatewayConfig;
@@ -12,6 +15,13 @@ use crate::metrics::GatewayMetrics;
 
 /// Monad RPC enforces a maximum 100 inclusive block span per `eth_getLogs` request.
 pub const MAX_LOG_BLOCK_RANGE: u64 = 100;
+
+/// Maximum `(tx_hash, log_index)` keys retained in memory to deduplicate WS + HTTP catch-up logs.
+const MAX_DEDUP_ENTRIES: usize = 4_096;
+const WS_RPC_PING_INTERVAL: Duration = Duration::from_secs(25);
+const WS_RPC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_RECONNECT_INITIAL_MS: u64 = 500;
+const WS_RECONNECT_MAX_MS: u64 = 15_000;
 
 const TAPPAY_LEDGER_EVENT_SIG: &str = "PaymentLogged(address,address,uint256,bytes32,uint256)";
 const MULTI_LEDGER_EVENT_SIG: &str = "PaymentLogged(address,address,address,uint256,bytes32)";
@@ -30,6 +40,17 @@ struct JsonRpcResponse<T> {
     error: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+struct WsSubscriptionEnvelope {
+    method: Option<String>,
+    params: Option<WsSubscriptionParams>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsSubscriptionParams {
+    result: Option<RawRpcLog>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawRpcLog {
@@ -38,10 +59,82 @@ pub struct RawRpcLog {
     pub data: String,
     pub transaction_hash: Option<String>,
     pub block_number: Option<String>,
+    #[serde(default)]
+    pub log_index: Option<String>,
+    #[serde(default)]
+    pub removed: Option<bool>,
+}
+
+/// Bounded FIFO deduplicator for `(tx_hash, log_index)` keys across WS and HTTP catch-up paths.
+pub struct LogDeduplicator {
+    capacity: usize,
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl LogDeduplicator {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            seen: HashSet::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+        }
+    }
+
+    /// Returns `true` if `key` has not been seen yet (and records it), or `false` if duplicate.
+    pub fn mark_if_new(&mut self, key: String) -> bool {
+        if self.seen.contains(&key) {
+            return false;
+        }
+        if self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        self.seen.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Extract a non-removed `RawRpcLog` from a JSON-RPC `eth_subscription` WebSocket frame.
+pub fn parse_ws_subscription_log(raw_text: &str) -> Option<RawRpcLog> {
+    let envelope: WsSubscriptionEnvelope = serde_json::from_str(raw_text).ok()?;
+    if envelope.method.as_deref() != Some("eth_subscription") {
+        return None;
+    }
+    let log = envelope.params?.result?;
+    if log.removed == Some(true) {
+        return None;
+    }
+    Some(log)
+}
+
+/// Build a stable deduplication key for a raw RPC log.
+pub fn log_dedup_key(log: &RawRpcLog) -> Option<String> {
+    let tx_hash = log.transaction_hash.as_deref()?.trim().to_lowercase();
+    let idx = log
+        .log_index
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_else(|| "0x0".to_string());
+    Some(format!("{tx_hash}:{idx}"))
 }
 
 /// Decode a raw `PaymentLogged` log from either TapPayLedger or MultiTokenLedger.
 pub fn decode_payment_log(log: &RawRpcLog, chain_id: u64) -> Option<PaymentLoggedEvent> {
+    if log.removed == Some(true) {
+        return None;
+    }
     let topic0 = log.topics.first()?.to_lowercase();
     let tappay_topic = topic_hash(TAPPAY_LEDGER_EVENT_SIG);
     let multi_topic = topic_hash(MULTI_LEDGER_EVENT_SIG);
@@ -128,13 +221,11 @@ fn be_word_to_decimal(word: &[u8]) -> Option<String> {
     if word.len() != 32 {
         return None;
     }
-    // Fast path for values fitting in u128 (covers > 3.4e38 wei, well beyond realistic token supplies).
     if word[0..16].iter().all(|&b| b == 0) {
         let mut buf = [0u8; 16];
         buf.copy_from_slice(&word[16..32]);
         return Some(u128::from_be_bytes(buf).to_string());
     }
-    // General big-endian base-10 conversion for arbitrary 256-bit integers.
     let mut digits: Vec<u8> = vec![0];
     for &byte in word {
         let mut carry = byte as u32;
@@ -161,7 +252,9 @@ fn be_word_to_decimal(word: &[u8]) -> Option<String> {
 }
 
 /// Spawn the background Monad event indexer.
-/// Streams `PaymentLogged` logs from configured ledgers once and fans out to all WebSocket subscribers.
+/// Uses persistent `eth_subscribe("logs")` WebSocket streaming when `MONAD_WS_RPC_URL` is
+/// configured, with automatic HTTP `eth_getLogs` catch-up on reconnects; falls back to
+/// HTTP polling when no WebSocket RPC URL is configured.
 pub fn spawn_monad_indexer(
     config: GatewayConfig,
     hub: Arc<PaymentHub>,
@@ -189,70 +282,264 @@ pub fn spawn_monad_indexer(
             .timeout(Duration::from_secs(8))
             .build()
             .expect("failed to build reqwest client");
-        let poll_interval = Duration::from_millis(config.indexer_poll_ms);
-        let mut next_block: Option<u64> = None;
+        let mut dedup = LogDeduplicator::new(MAX_DEDUP_ENTRIES);
 
-        info!(
-            chain_id = config.monad_chain_id,
-            ledger_count = addresses.len(),
-            poll_ms = config.indexer_poll_ms,
-            "Monad PaymentLogged indexer started"
-        );
+        if let Some(ws_url) = config.monad_ws_rpc_url.clone() {
+            info!(
+                chain_id = config.monad_chain_id,
+                ledger_count = addresses.len(),
+                mode = "ws_subscribe_with_http_catchup",
+                "Monad PaymentLogged indexer started"
+            );
+            run_ws_indexer_with_catchup(
+                &client, &config, &ws_url, &addresses, &topics, &hub, &metrics, &mut dedup,
+            )
+            .await;
+        } else {
+            info!(
+                chain_id = config.monad_chain_id,
+                ledger_count = addresses.len(),
+                poll_ms = config.indexer_poll_ms,
+                mode = "http_poll",
+                "Monad PaymentLogged indexer started"
+            );
+            run_http_poll_loop(
+                &client, &config, &addresses, &topics, &hub, &metrics, &mut dedup,
+            )
+            .await;
+        }
+    });
+}
 
-        loop {
-            match fetch_block_number(&client, &config.monad_rpc_url).await {
-                Ok(head) => {
-                    metrics.indexer_head_block.store(head, Ordering::Relaxed);
-                    let start = match next_block {
-                        Some(b) => b,
-                        None => {
-                            next_block = Some(head);
-                            tokio::time::sleep(poll_interval).await;
-                            continue;
-                        }
-                    };
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_indexer_with_catchup(
+    client: &reqwest::Client,
+    config: &GatewayConfig,
+    ws_url: &str,
+    addresses: &[String],
+    topics: &[String],
+    hub: &PaymentHub,
+    metrics: &GatewayMetrics,
+    dedup: &mut LogDeduplicator,
+) {
+    let mut backoff_ms = WS_RECONNECT_INITIAL_MS;
+    let mut next_block: Option<u64> = None;
 
-                    if start <= head {
-                        let end = (start + MAX_LOG_BLOCK_RANGE - 1).min(head);
-                        match fetch_logs(
-                            &client,
-                            &config.monad_rpc_url,
-                            &addresses,
-                            &topics,
-                            start,
-                            end,
-                        )
-                        .await
-                        {
-                            Ok(logs) => {
-                                for raw in logs {
-                                    if let Some(event) =
-                                        decode_payment_log(&raw, config.monad_chain_id)
-                                    {
-                                        metrics
-                                            .indexer_logs_processed
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        hub.publish(event);
-                                    }
-                                }
-                                next_block = Some(end + 1);
+    loop {
+        match run_single_ws_session(
+            ws_url,
+            config.monad_chain_id,
+            addresses,
+            topics,
+            hub,
+            metrics,
+            dedup,
+            &mut next_block,
+        )
+        .await
+        {
+            Ok(()) => {
+                backoff_ms = WS_RECONNECT_INITIAL_MS;
+            }
+            Err(reason) => {
+                metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
+                warn!(reason = %reason, "Monad WS eth_subscribe session ended; running HTTP catch-up");
+            }
+        }
+
+        // Catch up any blocks missed while the WebSocket was down.
+        http_catchup_once(
+            client,
+            config,
+            addresses,
+            topics,
+            hub,
+            metrics,
+            dedup,
+            &mut next_block,
+        )
+        .await;
+
+        metrics
+            .indexer_ws_reconnects
+            .fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        backoff_ms = (backoff_ms.saturating_mul(2)).min(WS_RECONNECT_MAX_MS);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_ws_session(
+    ws_url: &str,
+    chain_id: u64,
+    addresses: &[String],
+    topics: &[String],
+    hub: &PaymentHub,
+    metrics: &GatewayMetrics,
+    dedup: &mut LogDeduplicator,
+    next_block: &mut Option<u64>,
+) -> Result<(), &'static str> {
+    let (ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(ws_url),
+    )
+    .await
+    .map_err(|_| "ws connect timeout")?
+    .map_err(|_| "ws connect error")?;
+
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let sub_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_subscribe",
+        "params": [
+            "logs",
+            {
+                "address": addresses,
+                "topics": [topics]
+            }
+        ]
+    });
+    ws_tx
+        .send(WsMessage::Text(sub_req.to_string()))
+        .await
+        .map_err(|_| "ws subscribe send error")?;
+
+    let mut ping_interval = tokio::time::interval(WS_RPC_PING_INTERVAL);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if ws_tx.send(WsMessage::Ping(Vec::new())).await.is_err() {
+                    return Err("ws ping send failed");
+                }
+            }
+            frame = tokio::time::timeout(WS_RPC_READ_TIMEOUT, ws_rx.next()) => {
+                let msg = match frame {
+                    Ok(Some(Ok(m))) => m,
+                    Ok(Some(Err(_))) => return Err("ws read error"),
+                    Ok(None) => return Err("ws closed by peer"),
+                    Err(_) => return Err("ws read idle timeout"),
+                };
+                match msg {
+                    WsMessage::Text(text) => {
+                        if let Some(raw_log) = parse_ws_subscription_log(text.as_str()) {
+                            let is_new = log_dedup_key(&raw_log)
+                                .map(|k| dedup.mark_if_new(k))
+                                .unwrap_or(true);
+                            if !is_new {
+                                continue;
                             }
-                            Err(err) => {
-                                metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
-                                warn!(error = %err, from = start, to = end, "eth_getLogs failed");
+                            if let Some(event) = decode_payment_log(&raw_log, chain_id) {
+                                let blk = event.block_number;
+                                metrics.indexer_head_block.fetch_max(blk, Ordering::Relaxed);
+                                *next_block = Some(next_block.map_or(blk + 1, |cur| cur.max(blk + 1)));
+                                metrics.indexer_logs_processed.fetch_add(1, Ordering::Relaxed);
+                                metrics.indexer_ws_events.fetch_add(1, Ordering::Relaxed);
+                                hub.publish(event);
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, "eth_blockNumber failed");
+                    WsMessage::Ping(payload) => {
+                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
+                            return Err("ws pong send failed");
+                        }
+                    }
+                    WsMessage::Close(_) => return Err("ws close frame received"),
+                    _ => {}
                 }
             }
-
-            tokio::time::sleep(poll_interval).await;
         }
-    });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_http_poll_loop(
+    client: &reqwest::Client,
+    config: &GatewayConfig,
+    addresses: &[String],
+    topics: &[String],
+    hub: &PaymentHub,
+    metrics: &GatewayMetrics,
+    dedup: &mut LogDeduplicator,
+) {
+    let poll_interval = Duration::from_millis(config.indexer_poll_ms);
+    let mut next_block: Option<u64> = None;
+
+    loop {
+        http_catchup_once(
+            client,
+            config,
+            addresses,
+            topics,
+            hub,
+            metrics,
+            dedup,
+            &mut next_block,
+        )
+        .await;
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_catchup_once(
+    client: &reqwest::Client,
+    config: &GatewayConfig,
+    addresses: &[String],
+    topics: &[String],
+    hub: &PaymentHub,
+    metrics: &GatewayMetrics,
+    dedup: &mut LogDeduplicator,
+    next_block: &mut Option<u64>,
+) {
+    match fetch_block_number(client, &config.monad_rpc_url).await {
+        Ok(head) => {
+            metrics
+                .indexer_head_block
+                .fetch_max(head, Ordering::Relaxed);
+            let start = match *next_block {
+                Some(b) => b,
+                None => {
+                    *next_block = Some(head);
+                    return;
+                }
+            };
+
+            if start <= head {
+                let end = (start + MAX_LOG_BLOCK_RANGE - 1).min(head);
+                match fetch_logs(client, &config.monad_rpc_url, addresses, topics, start, end).await
+                {
+                    Ok(logs) => {
+                        for raw in logs {
+                            let is_new = log_dedup_key(&raw)
+                                .map(|k| dedup.mark_if_new(k))
+                                .unwrap_or(true);
+                            if !is_new {
+                                continue;
+                            }
+                            if let Some(event) = decode_payment_log(&raw, config.monad_chain_id) {
+                                metrics
+                                    .indexer_logs_processed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                hub.publish(event);
+                            }
+                        }
+                        *next_block = Some(end + 1);
+                    }
+                    Err(err) => {
+                        metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
+                        warn!(error = %err, from = start, to = end, "eth_getLogs failed");
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            metrics.indexer_rpc_errors.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, "eth_blockNumber failed");
+        }
+    }
 }
 
 async fn fetch_block_number(client: &reqwest::Client, rpc_url: &str) -> Result<u64, String> {
