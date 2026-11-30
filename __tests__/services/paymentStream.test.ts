@@ -1,6 +1,8 @@
 import {MONAD_CONFIG} from '../../src/config/monad';
 import {
+  deriveOptimisticPushUrl,
   getPaymentStreamUrl,
+  notifyOptimisticPayment,
   parsePaymentStreamHint,
   setPaymentStreamUrl,
   subscribeToPaymentStream,
@@ -215,5 +217,81 @@ describe('subscribeToPaymentStream', () => {
     expect(sockets[1].closed).toBe(true);
     jest.advanceTimersByTime(30_000);
     expect(sockets).toHaveLength(2);
+  });
+
+  it('routes stage-1 tx_pending_verified frames strictly to onOptimisticHint (never onHint)', () => {
+    const sockets: ReturnType<typeof createMockSocket>[] = [];
+    const onHint = jest.fn();
+    const onOptimisticHint = jest.fn();
+    const controller = new AbortController();
+
+    subscribeToPaymentStream(
+      {
+        address: RECEIVER,
+        sessionIdHash: SESSION_HASH,
+        url: 'wss://stream.tappay.xyz/ws',
+      },
+      {onHint, onOptimisticHint},
+      controller.signal,
+      () => {
+        const s = createMockSocket();
+        sockets.push(s);
+        return s;
+      },
+    );
+
+    sockets[0].triggerOpen();
+    sockets[0].triggerMessage({
+      type: 'tx_pending_verified',
+      finalized: false,
+      chainId: MONAD_CONFIG.chainId,
+      from: SENDER,
+      to: RECEIVER,
+      tokenSymbol: 'AUSD',
+      amountWei: '5000000',
+      sessionIdHash: SESSION_HASH,
+      txHash: TX_HASH,
+      blockNumber: 0,
+    });
+
+    expect(onHint).not.toHaveBeenCalled();
+    expect(onOptimisticHint).toHaveBeenCalledTimes(1);
+    expect(onOptimisticHint.mock.calls[0][0]).toMatchObject({
+      finalized: false,
+      blockNumber: 0,
+      amountWei: 5000000n,
+      txHash: TX_HASH,
+    });
+
+    // Rejects tx_pending_verified without explicit finalized: false
+    sockets[0].triggerMessage({
+      type: 'tx_pending_verified',
+      finalized: true,
+      chainId: MONAD_CONFIG.chainId,
+      from: SENDER,
+      to: RECEIVER,
+      amountWei: '5000000',
+      sessionIdHash: SESSION_HASH,
+      txHash: TX_HASH,
+      blockNumber: 0,
+    });
+    expect(onOptimisticHint).toHaveBeenCalledTimes(1);
+    controller.abort();
+  });
+
+  it('derives HTTPS optimistic endpoint and skips network when gateway is unconfigured', async () => {
+    expect(deriveOptimisticPushUrl('wss://gateway.tappay.xyz/ws')).toBe(
+      'https://gateway.tappay.xyz/v1/tx/optimistic',
+    );
+    expect(deriveOptimisticPushUrl('ws://insecure.example.com/ws')).toBeNull();
+
+    setPaymentStreamUrl(null);
+    const skipped = await notifyOptimisticPayment({
+      txHash: TX_HASH,
+      from: SENDER,
+      to: RECEIVER,
+      amountWei: 5000000n,
+    });
+    expect(skipped).toBe(false);
   });
 });

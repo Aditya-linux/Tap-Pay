@@ -25,6 +25,21 @@ export interface PaymentStreamHint {
   sessionIdHash?: string;
   txHash: string;
   blockNumber: number;
+  /** `true` for indexed on-chain `payment_logged`; `false` for stage-1 `tx_pending_verified`. */
+  finalized: boolean;
+}
+
+export interface OptimisticPaymentNotification {
+  chainId?: number;
+  txHash: string;
+  from: string;
+  to: string;
+  token?: string;
+  tokenSymbol?: string;
+  amountWei: bigint | string;
+  sessionIdHash?: string;
+  /** Optional explicit wss:// gateway URL override (defaults to configured global URL). */
+  url?: string | null;
 }
 
 export interface PaymentStreamSubscriptionParams {
@@ -114,7 +129,12 @@ export function parsePaymentStreamHint(
     return null;
   }
 
-  if (parsed.type !== 'payment_logged') {
+  const isFinalized = parsed.type === 'payment_logged';
+  const isOptimistic = parsed.type === 'tx_pending_verified';
+  if (!isFinalized && !isOptimistic) {
+    return null;
+  }
+  if (isOptimistic && parsed.finalized !== false) {
     return null;
   }
   if (parsed.chainId !== MONAD_CONFIG.chainId) {
@@ -132,7 +152,7 @@ export function parsePaymentStreamHint(
   if (
     typeof parsed.blockNumber !== 'number' ||
     !Number.isSafeInteger(parsed.blockNumber) ||
-    parsed.blockNumber <= 0
+    (isFinalized ? parsed.blockNumber <= 0 : parsed.blockNumber < 0)
   ) {
     return null;
   }
@@ -187,7 +207,72 @@ export function parsePaymentStreamHint(
     sessionIdHash,
     txHash: parsed.txHash,
     blockNumber: parsed.blockNumber,
+    finalized: isFinalized,
   };
+}
+
+/**
+ * Derive the HTTPS `/v1/tx/optimistic` endpoint from a validated `wss://` stream URL.
+ */
+export function deriveOptimisticPushUrl(wssUrl: string): string | null {
+  const check = validatePaymentStreamUrl(wssUrl);
+  if (!check.ok) {
+    return null;
+  }
+  const withoutScheme = check.url.slice('wss://'.length);
+  const slashIdx = withoutScheme.indexOf('/');
+  const authority = slashIdx === -1 ? withoutScheme : withoutScheme.slice(0, slashIdx);
+  if (!authority) {
+    return null;
+  }
+  return `https://${authority}/v1/tx/optimistic`;
+}
+
+/**
+ * Best-effort stage-1 notification to the Rust gateway after local transaction broadcast.
+ * No-op when no `wss://` payment stream gateway is configured. Never throws.
+ */
+export async function notifyOptimisticPayment(
+  params: OptimisticPaymentNotification,
+): Promise<boolean> {
+  const rawUrl = params.url !== undefined ? params.url : configuredStreamUrl;
+  if (!rawUrl) {
+    return false;
+  }
+  const endpoint = deriveOptimisticPushUrl(rawUrl);
+  if (!endpoint || typeof fetch !== 'function') {
+    return false;
+  }
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 2_500) : null;
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chainId: params.chainId ?? MONAD_CONFIG.chainId,
+        txHash: params.txHash,
+        from: params.from,
+        to: params.to,
+        token: params.token,
+        tokenSymbol: params.tokenSymbol,
+        amountWei:
+          typeof params.amountWei === 'bigint'
+            ? params.amountWei.toString()
+            : params.amountWei,
+        sessionIdHash: params.sessionIdHash,
+      }),
+      signal: controller?.signal,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timeout !== null) {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 export interface PaymentStreamHandle {
@@ -214,6 +299,7 @@ export function subscribeToPaymentStream(
   params: PaymentStreamSubscriptionParams,
   callbacks: {
     onHint: (hint: PaymentStreamHint) => void;
+    onOptimisticHint?: (hint: PaymentStreamHint) => void;
     onStatusChange?: (connected: boolean) => void;
   },
   signal?: AbortSignal,
@@ -326,8 +412,13 @@ export function subscribeToPaymentStream(
         return;
       }
       const hint = parsePaymentStreamHint(event?.data, params);
-      if (hint) {
+      if (!hint) {
+        return;
+      }
+      if (hint.finalized) {
         callbacks.onHint(hint);
+      } else {
+        callbacks.onOptimisticHint?.(hint);
       }
     };
 

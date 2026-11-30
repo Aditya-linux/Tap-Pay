@@ -13,10 +13,23 @@ import {
   cancelNfcRead,
   stopContinuousHceScan,
 } from './nfcReader';
-import {corroborateLog, getActiveRpcUrl, sendPayment, withRpcFailover} from './wallet';
+import {
+  corroborateLog,
+  getActiveRpcUrl,
+  getProvider,
+  getWalletAddress,
+  sendPayment,
+  withRpcFailover,
+} from './wallet';
 import {sendTokenTransfer} from './tokens/tokenTransfer';
 import {reverseResolveAddress} from './registry';
-import {subscribeToPaymentStream} from './paymentStream';
+import {
+  getPaymentStreamUrl,
+  notifyOptimisticPayment,
+  PaymentStreamHint,
+  subscribeToPaymentStream,
+} from './paymentStream';
+import {warmErc20PermitPreflight, warmFeeData} from './preflightCache';
 import {
   createSessionIdHash,
   hashSessionId,
@@ -150,8 +163,35 @@ export async function readTapRecipient(
 }
 
 /**
+ * Best-effort pre-tap warmup: populates gas fee snapshot and (for ERC-20 tokens)
+ * immutable EIP-2612 metadata + permit nonce before phones physically touch.
+ */
+export async function warmTapPreflight(tokenSymbol?: string): Promise<void> {
+  const provider = getProvider();
+  const tasks: Array<Promise<unknown>> = [warmFeeData(provider)];
+  if (tokenSymbol) {
+    const token = SUPPORTED_TOKENS[tokenSymbol.toUpperCase()];
+    if (token && !token.isNative && token.contractAddress) {
+      const owner = await getWalletAddress().catch(() => null);
+      if (owner) {
+        tasks.push(
+          warmErc20PermitPreflight(
+            provider,
+            token.contractAddress,
+            owner,
+            BigInt(MONAD_CONFIG.chainId),
+          ),
+        );
+      }
+    }
+  }
+  await Promise.allSettled(tasks);
+}
+
+/**
  * Step 2 — sign and broadcast to a recipient the user has ALREADY confirmed on screen.
- * Signing triggers the device biometric / screen-lock prompt inside sendPayment().
+ * Uses a pre-armed Tap-Ready session when constraints match strictly; otherwise triggers
+ * the device biometric / screen-lock prompt.
  */
 export async function broadcastTapPayment(
   receiverAddress: string,
@@ -206,6 +246,20 @@ export async function broadcastTapPayment(
 
   if (!result.txHash) {
     return {txHash: null, error: result.error || 'Transaction could not be broadcast.'};
+  }
+
+  if (getPaymentStreamUrl() && typeof getWalletAddress === 'function') {
+    const senderAddr = await getWalletAddress().catch(() => null);
+    if (senderAddr) {
+      notifyOptimisticPayment({
+        txHash: result.txHash,
+        from: senderAddr,
+        to: receiverAddress,
+        tokenSymbol: 'MON',
+        amountWei,
+        sessionIdHash,
+      }).catch(() => {});
+    }
   }
 
   return {txHash: result.txHash};
@@ -467,6 +521,7 @@ export async function waitForIncomingPayment(
   signal?: AbortSignal,
   expectedFilter?: IncomingPaymentFilter,
   initialStartBlockPromise?: Promise<number | null>,
+  onOptimisticHint?: (hint: PaymentStreamHint) => void,
 ): Promise<IncomingPaymentInfo> {
   if (signal?.aborted || timeoutMs <= 0) {
     return {detected: false};
@@ -510,6 +565,11 @@ export async function waitForIncomingPayment(
     },
     {
       onHint: () => {
+        hintPending = true;
+        wakePoll();
+      },
+      onOptimisticHint: hint => {
+        onOptimisticHint?.(hint);
         hintPending = true;
         wakePoll();
       },
