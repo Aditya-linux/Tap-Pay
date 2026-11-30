@@ -768,7 +768,29 @@ async fn relayer_worker_enforces_dedup_fail_closed_kms_nonce_reconciliation_and_
     let http_client = reqwest::Client::new();
     const MULTI_LEDGER: &str = "0x3333333333333333333333333333333333333333";
 
-    // 1. FailClosedKmsSigner refuses to sign (production default)
+    // 1. Third-party payer (from != relayer_shard) is refused so the relayer never charges its own shard account
+    let mut third_party_req = req1.clone();
+    third_party_req.from = ADDR_B.to_string();
+    third_party_req.to = ADDR_A.to_string();
+    third_party_req.session_id_hash = format!("0x{}", "33".repeat(32));
+    let tp_pool = RelayerPool::new(143, vec![ADDR_A.to_string()], metrics.clone());
+    tp_pool
+        .enqueue_permit_relay(&third_party_req)
+        .await
+        .unwrap();
+    let tp_outcome = process_next_shard_item(
+        &tp_pool,
+        0,
+        MULTI_LEDGER,
+        &rpc_url,
+        &http_client,
+        &MockTestSigner,
+        &metrics,
+    )
+    .await;
+    assert!(matches!(tp_outcome, SubmissionOutcome::Dropped { .. }));
+
+    // 2. FailClosedKmsSigner refuses to sign (production default) without creating a nonce gap
     let outcome = process_next_shard_item(
         &pool,
         0,
@@ -782,11 +804,12 @@ async fn relayer_worker_enforces_dedup_fail_closed_kms_nonce_reconciliation_and_
     assert!(matches!(outcome, SubmissionOutcome::Dropped { .. }));
     assert_eq!(
         metrics.relayer_submission_failures.load(Ordering::Relaxed),
-        1
+        2
     );
     assert_eq!(metrics.relayer_nonce_conflicts.load(Ordering::Relaxed), 1);
 
-    // 2. Enqueue a second permit and run MockTestSigner: first attempt retries on 503, second broadcasts at reconciled nonce
+    // 3. Enqueue a second permit and run MockTestSigner: first attempt retries on 503,
+    // second broadcasts at chain pending nonce 5 (no nonce gap left by the dropped permit above!)
     let mut req2 = req1;
     req2.session_id_hash = session_2;
     pool.enqueue_permit_relay(&req2).await.unwrap();
@@ -821,7 +844,7 @@ async fn relayer_worker_enforces_dedup_fail_closed_kms_nonce_reconciliation_and_
         second_try,
         SubmissionOutcome::Broadcast {
             tx_hash: expected_tx_hash,
-            nonce: 6,
+            nonce: 5,
             shard: ADDR_A.to_lowercase(),
         }
     );

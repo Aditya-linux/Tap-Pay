@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
@@ -147,6 +148,7 @@ pub enum SubmissionOutcome {
 #[derive(Debug)]
 struct ShardState {
     next_nonce: u64,
+    last_broadcast_nonce: Option<u64>,
     queue: VecDeque<QueuedPermitRelay>,
 }
 
@@ -176,6 +178,7 @@ impl RelayerPool {
                 address: address.to_lowercase(),
                 state: Mutex::new(ShardState {
                     next_nonce: 0,
+                    last_broadcast_nonce: None,
                     queue: VecDeque::new(),
                 }),
             })
@@ -211,32 +214,48 @@ impl RelayerPool {
         shard.state.lock().await.queue.pop_front()
     }
 
-    /// Reconcile a shard's local nonce cursor monotonically against the chain's pending nonce.
-    /// Returns the effective nonce to use for `assigned_nonce` (and `true` if a conflict/bump occurred).
-    pub async fn reconcile_shard_nonce(
+    /// Compute the next gap-free nonce for `shard_idx` using the chain's pending nonce and the
+    /// highest nonce actually broadcast by this shard (never advancing on pre-broadcast drops).
+    /// Returns `(effective_nonce, conflict_detected)`.
+    pub async fn next_broadcast_nonce(
         &self,
         shard_idx: usize,
-        assigned_nonce: u64,
         chain_pending_nonce: u64,
     ) -> (u64, bool) {
         let Some(shard) = self.shards.get(shard_idx) else {
-            return (assigned_nonce, false);
+            return (chain_pending_nonce, false);
         };
         let mut guard = shard.state.lock().await;
-        if chain_pending_nonce > assigned_nonce {
-            let effective = chain_pending_nonce;
-            if guard.next_nonce <= effective {
-                guard.next_nonce = effective + 1;
-            }
+        let expected_local = guard.last_broadcast_nonce.map(|n| n + 1).unwrap_or(0);
+        let conflict = chain_pending_nonce > expected_local;
+        if conflict {
             self.metrics
                 .relayer_nonce_conflicts
                 .fetch_add(1, Ordering::Relaxed);
-            (effective, true)
-        } else {
-            if chain_pending_nonce > guard.next_nonce {
-                guard.next_nonce = chain_pending_nonce;
+        }
+        let effective = match guard.last_broadcast_nonce {
+            Some(last) => (last + 1).max(chain_pending_nonce),
+            None => chain_pending_nonce,
+        };
+        if guard.next_nonce <= effective {
+            guard.next_nonce = effective + 1;
+        }
+        (effective, conflict)
+    }
+
+    /// Record that `nonce` was actually broadcast on `shard_idx` so later items advance cleanly.
+    pub async fn mark_nonce_broadcast(&self, shard_idx: usize, nonce: u64) {
+        if let Some(shard) = self.shards.get(shard_idx) {
+            let mut guard = shard.state.lock().await;
+            guard.last_broadcast_nonce = Some(
+                guard
+                    .last_broadcast_nonce
+                    .map(|prev| prev.max(nonce))
+                    .unwrap_or(nonce),
+            );
+            if guard.next_nonce <= nonce {
+                guard.next_nonce = nonce + 1;
             }
-            (assigned_nonce, false)
         }
     }
 
@@ -267,11 +286,6 @@ impl RelayerPool {
 
     fn record_session_if_new(&self, session_hash: &str) -> bool {
         let now = Instant::now();
-        if let Some(existing) = self.seen_sessions.get(session_hash) {
-            if now.duration_since(*existing) < SEEN_SESSION_TTL {
-                return false;
-            }
-        }
         if self.seen_sessions.len() >= MAX_SEEN_SESSIONS {
             let expired: Vec<String> = self
                 .seen_sessions
@@ -293,8 +307,19 @@ impl RelayerPool {
                 }
             }
         }
-        self.seen_sessions.insert(session_hash.to_string(), now);
-        true
+        match self.seen_sessions.entry(session_hash.to_string()) {
+            Entry::Occupied(mut occ) => {
+                if now.duration_since(*occ.get()) < SEEN_SESSION_TTL {
+                    return false;
+                }
+                *occ.get_mut() = now;
+                true
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(now);
+                true
+            }
+        }
     }
 
     /// Validate a gasless permit request, reject duplicate sessions, reserve a monotonic nonce
@@ -617,6 +642,19 @@ pub async fn process_next_shard_item(
         };
     }
 
+    // MultiTokenLedger.payERC20WithPermit binds `msg.sender` as the permit owner and token payer.
+    // Refuse third-party relay submissions where `from != relayer_shard` so the relayer never
+    // charges its own shard account or submits guaranteed-revert transactions until a dedicated
+    // meta-tx `payERC20WithPermitFrom(address payer, ...)` contract entrypoint is deployed.
+    if !item.request.from.eq_ignore_ascii_case(&item.relayer_shard) {
+        metrics
+            .relayer_submission_failures
+            .fetch_add(1, Ordering::Relaxed);
+        return SubmissionOutcome::Dropped {
+            reason: "MultiTokenLedger.payERC20WithPermit requires msg.sender == payer; third-party gasless relaying requires a payer-parameterized contract entrypoint".to_string(),
+        };
+    }
+
     if item.request.deadline <= current_unix_secs() {
         metrics
             .relayer_submission_failures
@@ -654,9 +692,7 @@ pub async fn process_next_shard_item(
         }
     };
 
-    let (effective_nonce, _reconciled) = pool
-        .reconcile_shard_nonce(shard_idx, item.assigned_nonce, chain_pending)
-        .await;
+    let (effective_nonce, _reconciled) = pool.next_broadcast_nonce(shard_idx, chain_pending).await;
 
     let unsigned = UnsignedRelayTx {
         chain_id: pool.chain_id(),
@@ -680,6 +716,7 @@ pub async fn process_next_shard_item(
 
     match broadcast_raw_tx(client, rpc_url, &raw_tx_hex).await {
         Ok(tx_hash) => {
+            pool.mark_nonce_broadcast(shard_idx, effective_nonce).await;
             metrics
                 .relayer_submissions_broadcast
                 .fetch_add(1, Ordering::Relaxed);
