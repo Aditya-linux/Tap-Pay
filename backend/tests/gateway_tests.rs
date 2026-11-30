@@ -11,8 +11,8 @@ use tappay_gateway::cache::EdgeCache;
 use tappay_gateway::config::{is_allowed_ws_url, GatewayConfig, DEFAULT_OPTIMISTIC_MAX_AMOUNT_WEI};
 use tappay_gateway::hub::{PaymentHub, PaymentLoggedEvent};
 use tappay_gateway::indexer::{
-    decode_payment_log, log_dedup_key, parse_ws_subscription_log, topic_hash, LogDeduplicator,
-    RawRpcLog,
+    decode_payment_log, log_dedup_key, parse_ws_subscribe_ack, parse_ws_subscription_log,
+    parse_ws_subscription_log_for_sub, topic_hash, LogDeduplicator, RawRpcLog,
 };
 use tappay_gateway::metrics::GatewayMetrics;
 use tappay_gateway::relayer::{PermitRelayRequest, RelayerPool};
@@ -403,6 +403,22 @@ fn ws_url_validation_and_subscription_log_deduplication() {
     assert_eq!(decoded.amount_wei, "12500000");
     assert_eq!(decoded.block_number, 256);
 
+    // Subscription ID matching & ack parsing
+    assert!(parse_ws_subscription_log_for_sub(&ws_frame, Some("0xsub1")).is_some());
+    assert!(parse_ws_subscription_log_for_sub(&ws_frame, Some("0xother")).is_none());
+    assert_eq!(
+        parse_ws_subscribe_ack(r#"{"jsonrpc":"2.0","id":1,"result":"0xsub1"}"#, 1),
+        Some(Ok("0xsub1".to_string()))
+    );
+    assert!(matches!(
+        parse_ws_subscribe_ack(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unsupported"}}"#,
+            1
+        ),
+        Some(Err(_))
+    ));
+    assert!(parse_ws_subscribe_ack(r#"{"jsonrpc":"2.0","id":2,"result":"0xsub1"}"#, 1).is_none());
+
     // Removed/reorged logs must be ignored
     let removed_frame = ws_frame.replace("\"removed\":false", "\"removed\":true");
     assert!(parse_ws_subscription_log(&removed_frame).is_none());
@@ -421,13 +437,26 @@ fn ws_url_validation_and_subscription_log_deduplication() {
 async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() {
     let valid_tx = format!("0x{}", "aa".repeat(32));
     let unknown_tx = format!("0x{}", "ff".repeat(32));
+    let session_hex = "cc".repeat(32);
+    let session_hash = format!("0x{session_hex}");
+    let multi_ledger = "0x6666666666666666666666666666666666666666";
+
+    // ABI-encode payERC20WithLog(TOKEN_AUSD, ADDR_B, 5_000_000, session_hash)
+    let selector = &topic_hash("payERC20WithLog(address,address,uint256,bytes32)")[2..10];
+    let word_token = &pad_address_topic(TOKEN_AUSD)[2..];
+    let word_to = &pad_address_topic(ADDR_B)[2..];
+    let word_amount = format!("{:064x}", 5_000_000u128);
+    let calldata = format!("0x{selector}{word_token}{word_to}{word_amount}{session_hex}");
+
     let valid_tx_for_rpc = valid_tx.clone();
+    let calldata_for_rpc = calldata.clone();
 
     // Start a local mock Monad JSON-RPC server answering eth_getTransactionByHash
     let mock_rpc = Router::new().route(
         "/",
         post(move |Json(req): Json<serde_json::Value>| {
             let expected_tx = valid_tx_for_rpc.clone();
+            let tx_input = calldata_for_rpc.clone();
             async move {
                 let requested = req["params"][0].as_str().unwrap_or_default().to_lowercase();
                 if requested == expected_tx {
@@ -436,7 +465,11 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
                         "id": 1,
                         "result": {
                             "hash": expected_tx,
-                            "from": ADDR_A
+                            "chainId": "0x8f",
+                            "from": ADDR_A,
+                            "to": multi_ledger,
+                            "value": "0x0",
+                            "input": tx_input
                         }
                     }))
                 } else {
@@ -480,7 +513,7 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
         "token": TOKEN_AUSD,
         "tokenSymbol": "AUSD",
         "amountWei": "5000000",
-        "sessionIdHash": format!("0x{}", "cc".repeat(32)),
+        "sessionIdHash": session_hash,
     });
     let resp = disabled_app
         .oneshot(
@@ -495,9 +528,10 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 
-    // 2. Enabled with mock RPC -> verify cap rejection, RPC verification, WS fan-out, and dedup
+    // 2. Enabled with mock RPC -> verify cap rejection, forged-field rejection, RPC verification, WS fan-out, and dedup
     let mut cfg = test_config(50);
     cfg.monad_rpc_url = format!("http://{rpc_addr}/");
+    cfg.multi_token_ledger_address = Some(multi_ledger.to_string());
     cfg.optimistic_push_enabled = true;
     cfg.optimistic_max_amount_wei = 20_000_000;
 
@@ -524,6 +558,7 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
         "txHash": valid_tx,
         "from": ADDR_A,
         "to": ADDR_B,
+        "token": TOKEN_AUSD,
         "amountWei": "25000000",
     });
     let resp = app
@@ -540,12 +575,38 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
+    // Forged recipient / amount on a real txHash -> 422 Unprocessable Entity (and must NOT poison dedup cache)
+    let forged_payload = serde_json::json!({
+        "chainId": 143,
+        "txHash": valid_tx,
+        "from": ADDR_A,
+        "to": SHARD_1,
+        "token": TOKEN_AUSD,
+        "tokenSymbol": "AUSD",
+        "amountWei": "19000000",
+        "sessionIdHash": session_hash,
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tx/optimistic")
+                .header("content-type", "application/json")
+                .body(Body::from(forged_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
     // Unknown tx on RPC -> 422 Unprocessable Entity
     let unknown_payload = serde_json::json!({
         "chainId": 143,
         "txHash": unknown_tx,
         "from": ADDR_A,
         "to": ADDR_B,
+        "token": TOKEN_AUSD,
         "amountWei": "5000000",
     });
     let resp = app
@@ -562,7 +623,7 @@ async fn optimistic_push_validates_cap_verifies_rpc_and_fans_out_stage1_event() 
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Valid tx verified on RPC -> 202 Accepted + stage-1 WS event pushed
+    // Valid tx verified on RPC (full calldata match) -> 202 Accepted + stage-1 WS event pushed
     let resp = app
         .clone()
         .oneshot(
