@@ -72,7 +72,8 @@
   "overrides": {
     "@react-native-community/cli-server-api": {
       "body-parser": "2.4.0"
-    }
+    },
+    "fast-xml-parser": "^5.12.1"
   },
   "engines": {
     "node": ">= 22.11.0"
